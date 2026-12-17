@@ -339,4 +339,92 @@ T["Lifecycle & Wiring"]["plugin/codecompanion-history.lua registers lazy command
     eq(true, res.refresh_cmd)
 end
 
+T["Lifecycle & Wiring"]["disables nowait on prefix-conflicting chat keymaps (gc vs gcs, gg vs ggf — Issue #72)"] = function()
+    local res = child.lua([[
+        local tmp = vim.fn.tempname()
+        local History = require("codecompanion._extensions.history").History
+        local cc_cfg = require("codecompanion.config").config
+        -- Ensure codeblock `gc` starts without explicit opts
+        cc_cfg.interactions.chat.keymaps.codeblock.opts = nil
+
+        History.new({
+            default_buf_title = "[CC] ",
+            keymap = "gg",
+            save_chat_keymap = "sc",
+            picker = "default",
+            dir_to_save = tmp,
+            auto_save = false,
+            auto_generate_title = false,
+            summary = { create_summary_keymap = "gcs", browse_summaries_keymap = "ggf" },
+        })
+
+        local km = cc_cfg.interactions.chat.keymaps
+        vim.fn.delete(tmp, "rf")
+        return {
+            gc_nowait = km.codeblock.opts and km.codeblock.opts.nowait,
+            gcs_nowait = km["Generate Summary"].opts and km["Generate Summary"].opts.nowait,
+            gg_nowait = km["Saved Chats"].opts and km["Saved Chats"].opts.nowait,
+            ggf_nowait = km["Browse Summaries"].opts and km["Browse Summaries"].opts.nowait,
+            sc_nowait = km["Save Current Chat"].opts and km["Save Current Chat"].opts.nowait,
+        }
+    ]])
+    eq(false, res.gc_nowait)
+    eq(nil, res.gcs_nowait)
+    eq(false, res.gg_nowait)
+    eq(nil, res.ggf_nowait)
+    eq(nil, res.sc_nowait)
+end
+
+T["Lifecycle & Wiring"]["create_chat normalizes table message content for rendering while keeping lossless chat.messages (Issue #53)"] = function()
+    local res = child.lua([[
+        local Storage = require("codecompanion._extensions.history.storage")
+        local UI = require("codecompanion._extensions.history.ui")
+        local tmp = vim.fn.tempname()
+        local storage = Storage.new({ dir_to_save = tmp })
+        local ui = UI.new({ default_buf_title = "[CC] ", picker = "default", picker_keymaps = {} }, storage, {})
+
+        local rendered_messages
+        local chat_mod = require("codecompanion.interactions.chat")
+        local orig_new = chat_mod.new
+        chat_mod.new = function(args)
+            rendered_messages = args.messages
+            return {
+                id = 53,
+                bufnr = vim.api.nvim_create_buf(false, true),
+                opts = {},
+                messages = {},
+                context_items = {},
+                context = { add = function() end },
+                tool_registry = { schemas = {}, in_use = {} },
+            }
+        end
+
+        local chat = ui:create_chat({
+            save_id = "issue_53",
+            title = "Table Content Chat",
+            messages = {
+                { role = "user", content = { { type = "text", text = "Hello from blocks" } }, opts = { visible = true } },
+                { role = "llm", content = { content = "Anthropic reply" }, opts = { visible = true } },
+            },
+        })
+
+        chat_mod.new = orig_new
+        vim.fn.delete(tmp, "rf")
+        return {
+            render_0_type = type(rendered_messages[1].content),
+            render_0_val = rendered_messages[1].content,
+            render_1_type = type(rendered_messages[2].content),
+            render_1_val = rendered_messages[2].content,
+            lossless_0_type = type(chat.messages[1].content),
+            lossless_1_type = type(chat.messages[2].content),
+        }
+    ]])
+    eq("string", res.render_0_type)
+    eq("Hello from blocks", res.render_0_val)
+    eq("string", res.render_1_type)
+    eq("Anthropic reply", res.render_1_val)
+    eq("table", res.lossless_0_type)
+    eq("table", res.lossless_1_type)
+end
+
 return T

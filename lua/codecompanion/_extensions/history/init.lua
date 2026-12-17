@@ -673,6 +673,67 @@ function History:_setup_keymaps()
             cc_config.interactions.chat.keymaps[name] = nil
         end
     end
+
+    -- Disable `nowait` on any chat keymap whose LHS is a strict prefix of another chat keymap
+    -- in the same mode (e.g. built-in `gc` codeblock vs default `gcs` summary, or custom layered
+    -- keymaps like `gg` + `ggf` — Issue #72). CodeCompanion's Keymaps:set defaults to `nowait = true`.
+    local all_maps = cc_config.interactions.chat.keymaps or {}
+    local mode_lhs = {} ---@type table<string, string[]>
+    local function iter_lhs(val)
+        if type(val) == "string" and val ~= "" then
+            return { val }
+        elseif type(val) == "table" then
+            local out = {}
+            for _, v in ipairs(val) do
+                if type(v) == "string" and v ~= "" then
+                    table.insert(out, v)
+                end
+            end
+            return out
+        end
+        return {}
+    end
+
+    for _, map in pairs(all_maps) do
+        if type(map) == "table" and type(map.modes) == "table" then
+            for mode, val in pairs(map.modes) do
+                if mode ~= "" then
+                    mode_lhs[mode] = mode_lhs[mode] or {}
+                    for _, lhs in ipairs(iter_lhs(val)) do
+                        table.insert(mode_lhs[mode], lhs)
+                    end
+                end
+            end
+        end
+    end
+
+    for _, map in pairs(all_maps) do
+        if type(map) == "table" and type(map.modes) == "table" then
+            local is_prefix = false
+            for mode, val in pairs(map.modes) do
+                local candidates = mode_lhs[mode]
+                if candidates then
+                    for _, lhs in ipairs(iter_lhs(val)) do
+                        for _, other in ipairs(candidates) do
+                            if #other > #lhs and vim.startswith(other, lhs) then
+                                is_prefix = true
+                                break
+                            end
+                        end
+                        if is_prefix then
+                            break
+                        end
+                    end
+                end
+                if is_prefix then
+                    break
+                end
+            end
+            if is_prefix then
+                map.opts = vim.tbl_deep_extend("keep", map.opts or {}, { nowait = false })
+            end
+        end
+    end
 end
 
 ---@type CodeCompanion.Extension

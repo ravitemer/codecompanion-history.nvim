@@ -899,8 +899,15 @@ function UI:create_chat(chat_data)
         and config.display.chat.input
         and config.display.chat.input.layout == "split"
 
-    -- Only append a trailing empty user prompt for legacy buffer-mode chats without saved ui_lines
+    -- Normalize non-string `content` tables for buffer rendering (CodeCompanion's `add_messages_to_buf`
+    -- calls `vim.split(msg.content, "\n")` which errors on table content — Issue #53).
+    -- Lossless `raw_messages` are restored onto `chat.messages` right after `Chat.new()`.
     local render_messages = vim.deepcopy(raw_messages)
+    for _, msg in ipairs(render_messages) do
+        if type(msg) == "table" and msg.content ~= nil and type(msg.content) ~= "string" then
+            msg.content = utils.extract_text_content(msg.content)
+        end
+    end
     local last_msg = render_messages[#render_messages]
     if
         not has_ui_lines
