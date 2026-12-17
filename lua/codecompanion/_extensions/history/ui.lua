@@ -30,6 +30,7 @@ function UI.new(opts, storage, title_generator)
     self.picker_keymaps = opts.picker_keymaps
     self._preview_cache = {}
     self._preview_cache_order = {}
+    self._scope_project_only = false
 
     log:trace("Initialized UI with picker: %s", opts.picker)
     return self --[[@as CodeCompanion.History.UI]]
@@ -279,9 +280,10 @@ end
 ---@param items_data table<string,CodeCompanion.History.ChatIndexData> | table<string,CodeCompanion.History.SummaryIndexData> Raw items from storage
 ---@param handlers CodeCompanion.History.UIHandlers Handlers for item actions
 ---@param current_item_id? string Current item ID for highlighting
-function UI:_open_items(item_type, items_data, handlers, current_item_id)
+---@param title_override? string Optional custom picker title
+function UI:_open_items(item_type, items_data, handlers, current_item_id, title_override)
     local item_name = item_type == "chat" and "chats" or "summaries"
-    local item_name_title = item_type == "chat" and "Saved Chats" or "Saved Summaries"
+    local item_name_title = title_override or (item_type == "chat" and "Saved Chats" or "Saved Summaries")
 
     log:trace("Opening %s browser", item_name)
 
@@ -325,9 +327,39 @@ function UI:open_saved_chats(filter_fn)
     local codecompanion = require("codecompanion")
     local last_chat = codecompanion.last_chat() --[[@as CodeCompanion.History.Chat?]]
 
-    self:_open_items("chat", self.storage:get_chats(filter_fn), {
+    local current_project_root = utils.find_project_root()
+    local effective_filter = filter_fn
+    local picker_title = "Saved Chats"
+
+    if self._scope_project_only then
+        local project_name = vim.fs.basename(current_project_root) or current_project_root
+        picker_title = string.format("Saved Chats [Project: %s]", project_name)
+        effective_filter = function(chat_data)
+            if filter_fn and not filter_fn(chat_data) then
+                return false
+            end
+            return chat_data.project_root == current_project_root
+        end
+    end
+
+    local chats = self.storage:get_chats(effective_filter)
+    if self._scope_project_only and vim.tbl_isempty(chats) then
+        local all_chats = self.storage:get_chats(filter_fn)
+        if not vim.tbl_isempty(all_chats) then
+            vim.notify("No chats in current project — showing all chats", vim.log.levels.INFO)
+            self._scope_project_only = false
+            picker_title = "Saved Chats"
+            chats = all_chats
+        end
+    end
+
+    self:_open_items("chat", chats, {
         on_open = function()
             log:trace("Opening saved chats picker")
+            self:open_saved_chats(filter_fn)
+        end,
+        on_toggle_scope = function()
+            self._scope_project_only = not self._scope_project_only
             self:open_saved_chats(filter_fn)
         end,
         ---@param chat_data CodeCompanion.History.ChatData
@@ -464,7 +496,7 @@ function UI:open_saved_chats(filter_fn)
                 end
             end)
         end,
-    }, last_chat and last_chat.opts.save_id)
+    }, last_chat and last_chat.opts.save_id, picker_title)
 end
 
 ---Handle summary selection from the picker
@@ -727,6 +759,131 @@ local function restore_chat_tools(chat, chat_data)
     end
 end
 
+---Apply a saved model to an active ACP connection (supports v20 config_options and legacy set_model)
+---@param conn table CodeCompanion.ACP.Connection
+---@param saved_model string
+local function apply_acp_model(conn, saved_model)
+    if not conn or not saved_model or saved_model == "" or saved_model == "unknown" then
+        return
+    end
+    -- CodeCompanion v20 ACP config_options API (see interactions/chat/acp/defaults.lua)
+    if type(conn.get_config_options) == "function" and type(conn.set_config_option) == "function" then
+        local ok_opts, config_opts = pcall(conn.get_config_options, conn)
+        if ok_opts and type(config_opts) == "table" then
+            for _, opt in ipairs(config_opts) do
+                if opt.category == "model" and opt.type == "select" then
+                    if opt.currentValue ~= saved_model then
+                        pcall(conn.set_config_option, conn, opt.id, saved_model)
+                    end
+                    return
+                end
+            end
+        end
+    end
+    -- Legacy ACP set_model fallback
+    if type(conn.set_model) == "function" then
+        pcall(conn.set_model, conn, saved_model)
+    end
+end
+
+---Clear `_meta.sent` on restored ACP messages so agents without `session/load` still receive prior context (#63)
+---@param messages table[]
+local function reset_acp_sent_flags(messages)
+    for _, msg in ipairs(messages or {}) do
+        if type(msg) == "table" and type(msg._meta) == "table" and msg._meta.sent then
+            msg._meta.sent = nil
+        end
+    end
+end
+
+---Resume an ACP chat's server-side session (`session/load`) and saved model once connected (#63, #73, #74, #75)
+---@param chat CodeCompanion.History.Chat
+---@param chat_data CodeCompanion.History.ChatData
+---@param saved_model? string
+local function attach_acp_restore(chat, chat_data, saved_model)
+    if not chat.adapter or chat.adapter.type ~= "acp" then
+        return
+    end
+
+    local session_id = chat_data.acp_session_id
+    local has_model = type(saved_model) == "string" and saved_model ~= "" and saved_model ~= "unknown"
+    if not session_id and not has_model then
+        -- No server-side session to load: clear `_meta.sent` so prior messages are passed to the new ACP session
+        reset_acp_sent_flags(chat.messages)
+        return
+    end
+
+    local function run_acp_restore()
+        if not chat.bufnr or not vim.api.nvim_buf_is_valid(chat.bufnr) then
+            return
+        end
+        local conn = chat.acp_connection
+        if not conn or (type(conn.is_ready) == "function" and not conn:is_ready()) then
+            return
+        end
+
+        local ok_async, async = pcall(require, "codecompanion.utils.async")
+        local function do_restore()
+            local session_loaded = false
+            if session_id and type(conn.can_load_session) == "function" and conn:can_load_session() then
+                log:trace("Loading ACP session via session/load: %s", session_id)
+                local ok_load, loaded = pcall(conn.load_session, conn, session_id, {
+                    on_session_update = function() end,
+                })
+                if ok_load and loaded then
+                    session_loaded = true
+                    local ok_cmd, acp_commands = pcall(require, "codecompanion.interactions.chat.acp.commands")
+                    if ok_cmd and acp_commands and type(acp_commands.link_buffer_to_session) == "function" then
+                        pcall(acp_commands.link_buffer_to_session, chat.bufnr, conn.session_id)
+                    end
+                    log:debug("Resumed ACP session %s for chat %s", session_id, chat.opts.save_id or "N/A")
+                else
+                    log:warn("ACP session/load failed for %s; falling back to message replay", session_id)
+                end
+            end
+
+            -- If agent doesn't support session/load or load failed, clear `_meta.sent` so context isn't dropped
+            if not session_loaded then
+                reset_acp_sent_flags(chat.messages)
+            end
+
+            if has_model then
+                apply_acp_model(conn, saved_model)
+            end
+            if type(chat.update_metadata) == "function" then
+                pcall(chat.update_metadata, chat)
+            end
+        end
+
+        if ok_async and async and type(async.sync) == "function" then
+            async.sync(do_restore)()
+        else
+            do_restore()
+        end
+    end
+
+    -- If already connected, run immediately; otherwise trigger once on CodeCompanionACPConnected for this buffer
+    if chat.acp_connection and type(chat.acp_connection.is_ready) == "function" and chat.acp_connection:is_ready() then
+        vim.schedule(run_acp_restore)
+        return
+    end
+
+    -- Pre-clear `_meta.sent` if there is no saved session_id (model-only restore)
+    if not session_id then
+        reset_acp_sent_flags(chat.messages)
+    end
+
+    vim.api.nvim_create_autocmd("User", {
+        pattern = "CodeCompanionACPConnected",
+        callback = function(ev)
+            if ev.data and ev.data.bufnr == chat.bufnr then
+                vim.schedule(run_acp_restore)
+                return true -- one-shot autocmd
+            end
+        end,
+    })
+end
+
 ---Creates a new chat from the given chat data restoring what it can along with the adapter, settings. If adapter is not found, ask user to select another adapter. If adapter is found but model is not available, uses the adapter's default model.
 ---@param chat_data? CodeCompanion.History.ChatData
 ---@return CodeCompanion.History.Chat?
@@ -817,6 +974,9 @@ function UI:create_chat(chat_data)
         if title and title ~= "" then
             self:sync_native_title(chat, title)
         end
+
+        -- Resume ACP server-side session (`session/load`) + saved model when restoring ACP chats
+        attach_acp_restore(chat, chat_data, chat_data.model or (settings and settings.model))
 
         -- Restore exact UI buffer lines (supports both buffer and v20 split-input layouts)
         if has_ui_lines and chat.prompt and type(chat.prompt.restore_lines) == "function" then

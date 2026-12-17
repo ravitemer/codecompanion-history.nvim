@@ -2,6 +2,7 @@
 ---@module "codecompanion"
 
 local log = require("codecompanion._extensions.history.log")
+local utils = require("codecompanion._extensions.history.utils")
 
 ---@return string?
 local function get_summary_dir()
@@ -87,11 +88,28 @@ M.vectorise = check_vectorcode_wrap(function(path)
     end)
 end)
 
+---Rebuild the VectorCode collection cleanly after summaries are deleted so stale vectors don't linger (Discussion #66)
+M.reindex = check_vectorcode_wrap(function()
+    local summary_dir = get_summary_dir()
+    if summary_dir == nil then
+        return
+    end
+    vim.system({ M.opts.vectorcode_exe, "drop", "--project_root", summary_dir }, {}, function(out)
+        vim.schedule(function()
+            if out.code ~= 0 then
+                log:debug("VectorCode drop returned code %s: %s", tostring(out.code), tostring(out.stderr))
+                return
+            end
+            M.vectorise()
+        end)
+    end)
+end)
+
 ---@param opts? CodeCompanion.History.MemoryTool.Opts
 ---@param tool_name? string
 ---@return CodeCompanion.Tools.Tool|{}
 M.make_memory_tool = check_vectorcode_wrap(function(opts, tool_name)
-    opts = vim.tbl_deep_extend("force", { default_num = 10 }, opts or {})
+    opts = vim.tbl_deep_extend("force", { default_num = 10, project_only = false }, opts or {})
     tool_name = tool_name or M.opts.tool_name or "chat_history"
 
     ---@type CodeCompanion.Tools.Tool|{}
@@ -225,10 +243,30 @@ M.make_memory_tool = check_vectorcode_wrap(function(opts, tool_name)
                     return
                 end
 
+                -- Optional per-project filtering (Issue #51)
+                local current_project = opts.project_only and utils.find_project_root() or nil
+                local summaries_index = nil
+                if current_project then
+                    local ok_h, hist_mod = pcall(require, "codecompanion._extensions.history")
+                    if ok_h and hist_mod and hist_mod.exports and hist_mod.exports.get_summaries then
+                        summaries_index = hist_mod.exports.get_summaries()
+                    end
+                end
+
                 local blocks = {}
                 for _, result in ipairs(results) do
                     if type(result) == "table" and type(result.document) == "string" then
-                        table.insert(blocks, string.format("<memory>\n%s\n</memory>", result.document))
+                        local keep = true
+                        if current_project and summaries_index and type(result.path) == "string" then
+                            local stem = vim.fn.fnamemodify(result.path, ":t:r")
+                            local meta = summaries_index[stem]
+                            if meta and meta.project_root and meta.project_root ~= current_project then
+                                keep = false
+                            end
+                        end
+                        if keep then
+                            table.insert(blocks, string.format("<memory>\n%s\n</memory>", result.document))
+                        end
                     end
                 end
 

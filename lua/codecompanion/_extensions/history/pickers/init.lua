@@ -23,6 +23,9 @@ local picker_configs = {
                 and snacks_module.config.picker.enabled
         end,
     },
+    mini = {
+        module = "mini.pick",
+    },
 }
 
 ---@param providers CodeCompanion.History.Pickers[] Provider names to check in order
@@ -52,7 +55,7 @@ end
 ---@return CodeCompanion.History.Pickers resolved picker name
 local function get_history_picker()
     -- Priority order for history pickers
-    local providers = { "telescope", "fzf-lua", "snacks" }
+    local providers = { "telescope", "fzf-lua", "snacks", "mini" }
     return find_available_picker(providers, picker_configs, "default")
 end
 

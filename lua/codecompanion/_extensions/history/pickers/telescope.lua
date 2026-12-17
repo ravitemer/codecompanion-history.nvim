@@ -27,7 +27,8 @@ function TelescopePicker:browse()
             previewer = require("telescope.previewers").new_buffer_previewer({
                 title = self:get_item_name_singular():gsub("^%l", string.upper) .. " Preview",
                 define_preview = function(preview_state, entry)
-                    local lines = self.config.handlers.on_preview(entry)
+                    local item = entry and entry.value or entry
+                    local lines = self.config.handlers.on_preview(item)
                     if not lines then
                         return
                     end
@@ -44,7 +45,6 @@ function TelescopePicker:browse()
                     local selections = picker:get_multi_selection()
 
                     if #selections == 0 then
-                        -- If no multi-selection, use current selection
                         local selection = action_state.get_selected_entry()
                         if selection then
                             selections = { selection }
@@ -53,16 +53,14 @@ function TelescopePicker:browse()
 
                     actions.close(prompt_bufnr)
 
-                    -- Extract chat data from selections
-                    local chats_to_delete = {}
+                    local items_to_delete = {}
                     for _, selection in ipairs(selections) do
-                        table.insert(chats_to_delete, selection.value)
+                        table.insert(items_to_delete, selection.value)
                     end
 
-                    self.config.handlers.on_delete(chats_to_delete)
+                    self.config.handlers.on_delete(items_to_delete)
                 end
 
-                -- Function to handle renaming
                 local rename_selection = function()
                     local selection = action_state.get_selected_entry()
                     if not selection then
@@ -71,7 +69,7 @@ function TelescopePicker:browse()
                     actions.close(prompt_bufnr)
                     self.config.handlers.on_rename(selection.value)
                 end
-                -- Function to handle duplication
+
                 local duplicate_selection = function()
                     local selection = action_state.get_selected_entry()
                     if not selection then
@@ -81,7 +79,14 @@ function TelescopePicker:browse()
                     self.config.handlers.on_duplicate(selection.value)
                 end
 
-                -- Select action
+                local toggle_scope = function()
+                    if not self.config.handlers.on_toggle_scope then
+                        return
+                    end
+                    actions.close(prompt_bufnr)
+                    self.config.handlers.on_toggle_scope()
+                end
+
                 actions.select_default:replace(function()
                     local selection = action_state.get_selected_entry()
                     if not selection then
@@ -91,41 +96,25 @@ function TelescopePicker:browse()
                     self.config.handlers.on_select(selection.value)
                 end)
 
-                -- Delete items (normal mode and insert mode)
-                vim.keymap.set({ "n" }, self.config.keymaps.delete.n, delete_selections, {
-                    buffer = prompt_bufnr,
-                    silent = true,
-                    nowait = true,
-                })
-                vim.keymap.set({ "i" }, self.config.keymaps.delete.i, delete_selections, {
-                    buffer = prompt_bufnr,
-                    silent = true,
-                    nowait = true,
-                })
+                local keymaps = self.config.keymaps or {}
+                local function bind_action(km, fn)
+                    if type(km) ~= "table" then
+                        return
+                    end
+                    if type(km.n) == "string" and km.n ~= "" then
+                        vim.keymap.set("n", km.n, fn, { buffer = prompt_bufnr, silent = true, nowait = true })
+                    end
+                    if type(km.i) == "string" and km.i ~= "" then
+                        vim.keymap.set("i", km.i, fn, { buffer = prompt_bufnr, silent = true, nowait = true })
+                    end
+                end
 
-                -- Rename items (normal mode and insert mode)
-                vim.keymap.set({ "n" }, self.config.keymaps.rename.n, rename_selection, {
-                    buffer = prompt_bufnr,
-                    silent = true,
-                    nowait = true,
-                })
-                vim.keymap.set({ "i" }, self.config.keymaps.rename.i, rename_selection, {
-                    buffer = prompt_bufnr,
-                    silent = true,
-                    nowait = true,
-                })
-
-                -- Duplicate chat (normal mode and <C-y> in insert mode)
-                vim.keymap.set({ "n" }, self.config.keymaps.duplicate.n, duplicate_selection, {
-                    buffer = prompt_bufnr,
-                    silent = true,
-                    nowait = true,
-                })
-                vim.keymap.set({ "i" }, self.config.keymaps.duplicate.i, duplicate_selection, {
-                    buffer = prompt_bufnr,
-                    silent = true,
-                    nowait = true,
-                })
+                bind_action(keymaps.delete, delete_selections)
+                bind_action(keymaps.rename, rename_selection)
+                bind_action(keymaps.duplicate, duplicate_selection)
+                if self.config.handlers.on_toggle_scope then
+                    bind_action(keymaps.toggle_scope, toggle_scope)
+                end
 
                 return true
             end,

@@ -5,17 +5,45 @@ local SnacksPicker = setmetatable({}, {
 SnacksPicker.__index = SnacksPicker
 
 function SnacksPicker:browse()
+    local keymaps = self.config.keymaps or {}
+    local input_keys = {}
+    local list_keys = {}
+
+    local function bind_action(km, action_name)
+        if type(km) ~= "table" then
+            return
+        end
+        if type(km.n) == "string" and km.n ~= "" then
+            input_keys[km.n] = { action_name, mode = "n" }
+            list_keys[km.n] = { action_name, mode = "n" }
+        end
+        if type(km.i) == "string" and km.i ~= "" then
+            input_keys[km.i] = { action_name, mode = "i" }
+        end
+    end
+
+    bind_action(keymaps.delete, "delete_item")
+    bind_action(keymaps.rename, "rename_item")
+    bind_action(keymaps.duplicate, "duplicate_item")
+    if self.config.handlers.on_toggle_scope then
+        bind_action(keymaps.toggle_scope, "toggle_scope")
+    end
+
+    -- Shallow-copy items so Snacks' internal transform fields don't mutate caller data
+    local picker_items = {}
+    for _, entry in ipairs(self.config.items) do
+        local copy = vim.tbl_extend("force", {}, entry)
+        copy.file = self:get_item_id(entry)
+        copy.text = self:get_item_title(entry)
+        table.insert(picker_items, copy)
+    end
+
     require("snacks.picker").pick({
         title = self.config.title,
-        items = self.config.items,
+        items = picker_items,
         main = { file = false, float = true },
         format = function(item)
             return { { self:format_entry(item) } }
-        end,
-        transform = function(item)
-            item.file = self:get_item_id(item)
-            item.text = self:get_item_title(item)
-            return item
         end,
         preview = function(ctx)
             local item = ctx.item
@@ -58,37 +86,32 @@ function SnacksPicker:browse()
                 picker:close()
                 self.config.handlers.on_delete(selections)
             end,
-            duplicate_chat = function(picker)
+            duplicate_item = function(picker)
                 local selections = picker:selected({ fallback = true })
                 if #selections ~= 1 then
-                    return vim.notify("Can duplicate only one chat at a time", vim.log.levels.WARN)
+                    return vim.notify(
+                        "Can duplicate only one " .. self:get_item_name_singular() .. " at a time",
+                        vim.log.levels.WARN
+                    )
                 end
                 local selection = selections[1]
                 picker:close()
                 self.config.handlers.on_duplicate(selection)
             end,
+            toggle_scope = function(picker)
+                if not self.config.handlers.on_toggle_scope then
+                    return
+                end
+                picker:close()
+                self.config.handlers.on_toggle_scope()
+            end,
         },
-
         win = {
             input = {
-                keys = {
-                    [self.config.keymaps.delete.n] = { "delete_item", mode = "n" },
-                    [self.config.keymaps.delete.i] = { "delete_item", mode = "i" },
-                    [self.config.keymaps.rename.n] = { "rename_item", mode = "n" },
-                    [self.config.keymaps.rename.i] = { "rename_item", mode = "i" },
-                    [self.config.keymaps.duplicate.n] = { "duplicate_chat", mode = "n" },
-                    [self.config.keymaps.duplicate.i] = { "duplicate_chat", mode = "i" },
-                },
+                keys = input_keys,
             },
             list = {
-                keys = {
-                    [self.config.keymaps.delete.n] = { "delete_item", mode = "n" },
-                    [self.config.keymaps.delete.i] = { "delete_item", mode = "i" },
-                    [self.config.keymaps.rename.n] = { "rename_item", mode = "n" },
-                    [self.config.keymaps.rename.i] = { "rename_item", mode = "i" },
-                    [self.config.keymaps.duplicate.n] = { "duplicate_chat", mode = "n" },
-                    [self.config.keymaps.duplicate.i] = { "duplicate_chat", mode = "i" },
-                },
+                keys = list_keys,
             },
         },
     })

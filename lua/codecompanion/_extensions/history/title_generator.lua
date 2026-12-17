@@ -120,17 +120,19 @@ end
 ---@param chat CodeCompanion.History.Chat The chat object containing messages and ID
 ---@param callback fun(title: string|nil, error_msg?: string|nil) Callback function to receive the generated title
 ---@param is_refresh? boolean Whether this is a title refresh (default: false)
+---@param generate_opts? { force?: boolean } Optional overrides (e.g., force=true for manual refresh)
 ---@return table|nil request_handle Optional request handle with `:cancel()` when using Background API
-function TitleGenerator:generate(chat, callback, is_refresh)
-    if not self.opts.auto_generate_title then
+function TitleGenerator:generate(chat, callback, is_refresh, generate_opts)
+    local force = generate_opts and generate_opts.force == true
+    if not force and not self.opts.auto_generate_title then
         return nil
     end
 
     is_refresh = is_refresh or false
 
-    -- Early return when a title already exists, unless this is an explicit refresh
+    -- Early return when a title already exists, unless this is an explicit refresh or forced
     local existing_title = get_existing_title(chat)
-    if not is_refresh and existing_title then
+    if not is_refresh and not force and existing_title then
         log:trace("Using existing chat title: %s", existing_title)
         callback(existing_title)
         return nil
@@ -208,12 +210,28 @@ function TitleGenerator:generate(chat, callback, is_refresh)
         tostring(is_refresh)
     )
 
-    -- Create prompt for title generation
+    -- Create prompt for title generation (supports custom prompt, language, and max_words — Issue #70)
+    local gen_opts = self.opts.title_generation_opts or {}
+    local max_words = tonumber(gen_opts.max_words) or 5
+    local language = type(gen_opts.language) == "string" and vim.trim(gen_opts.language) ~= "" and gen_opts.language
+        or nil
+    local language_instruction = language and string.format(" Write the title in %s.", language) or ""
+
     local prompt
-    if is_refresh then
+    if type(gen_opts.prompt) == "function" then
+        prompt = gen_opts.prompt({
+            conversation = conversation_context,
+            is_refresh = is_refresh,
+            original_title = existing_title,
+            max_words = max_words,
+            language = language,
+        })
+    elseif type(gen_opts.prompt) == "string" and gen_opts.prompt ~= "" then
+        prompt = gen_opts.prompt .. "\n\nConversation:\n" .. conversation_context
+    elseif is_refresh then
         local original_title = existing_title or "Unknown"
         prompt = string.format(
-            [[The conversation has evolved since the original title was generated. Based on the recent conversation below, generate a new concise title (max 5 words) that better reflects the current topic.
+            [[The conversation has evolved since the original title was generated. Based on the recent conversation below, generate a new concise title (max %d words) that better reflects the current topic.%s
 
 Original title: "%s"
 
@@ -223,12 +241,14 @@ Recent conversation:
 Generate a new title that captures the main topic of the recent conversation. Do not include any special characters or quotes. Your response should contain only the new title.
 
 New Title:]],
+            max_words,
+            language_instruction,
             original_title,
             conversation_context
         )
     else
         prompt = string.format(
-            [[Generate a very short and concise title (max 5 words) for this chat based on the following conversation:
+            [[Generate a very short and concise title (max %d words) for this chat based on the following conversation:%s
 Do not include any special characters or quotes. Your response shouldn't contain any other text, just the title.
 
 ===
@@ -242,6 +262,8 @@ Examples:
 Conversation:
 %s
 Title:]],
+            max_words,
+            language_instruction,
             conversation_context
         )
     end

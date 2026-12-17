@@ -333,12 +333,29 @@ local function validate_chat_object(chat)
     return true
 end
 
----Resolve the active model name across HTTP and ACP adapters
+---Resolve the active model name across HTTP and ACP adapters (supports v20 ACP config_options + legacy _models)
 ---@param chat CodeCompanion.History.Chat
 ---@return string|nil
 local function get_chat_model(chat)
     if chat.settings and type(chat.settings.model) == "string" and chat.settings.model ~= "" then
         return chat.settings.model
+    end
+    if chat.acp_connection then
+        -- CodeCompanion v20 ACP config options (`category == "model"`)
+        if type(chat.acp_connection.get_config_options) == "function" then
+            local ok_opts, config_opts = pcall(chat.acp_connection.get_config_options, chat.acp_connection)
+            if ok_opts and type(config_opts) == "table" then
+                for _, opt in ipairs(config_opts) do
+                    if opt.category == "model" and type(opt.currentValue) == "string" and opt.currentValue ~= "" then
+                        return opt.currentValue
+                    end
+                end
+            end
+        end
+        -- Legacy ACP `_models.currentModelId`
+        if chat.acp_connection._models and type(chat.acp_connection._models.currentModelId) == "string" then
+            return chat.acp_connection._models.currentModelId
+        end
     end
     if chat.adapter then
         local ok_au, adapter_utils = pcall(require, "codecompanion.adapters.utils")
@@ -348,9 +365,6 @@ local function get_chat_model(chat)
                 return m
             end
         end
-    end
-    if chat.acp_connection and chat.acp_connection._models and chat.acp_connection._models.currentModelId then
-        return chat.acp_connection._models.currentModelId
     end
     return nil
 end
@@ -725,12 +739,15 @@ function Storage:delete_summaries(summary_ids)
         return 0
     end
 
+    local deleted_paths = {}
     for _, id in ipairs(valid_ids) do
         local summary_path = self:get_summary_path(id)
         if summary_path then
             local delete_result = utils.delete_file(summary_path)
             if not delete_result.ok then
                 log:error("Failed to delete summary file %s: %s", summary_path, delete_result.error)
+            else
+                table.insert(deleted_paths, summary_path)
             end
         end
     end
@@ -753,6 +770,10 @@ function Storage:delete_summaries(summary_ids)
     end
 
     self:_invalidate_summaries_cache()
+    utils.fire("SummaryDeleted", {
+        summary_ids = valid_ids,
+        paths = deleted_paths,
+    })
     return #valid_ids
 end
 

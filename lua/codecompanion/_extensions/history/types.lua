@@ -1,6 +1,6 @@
 ---@meta CodeCompanion.Extension
 
----@alias CodeCompanion.History.Pickers "telescope" | "snacks" | "fzf-lua" |  "default"
+---@alias CodeCompanion.History.Pickers "telescope" | "snacks" | "fzf-lua" | "mini" | "default"
 
 ---@class CodeCompanion.History.GenOpts
 ---@field adapter? string? The adapter to use for generation
@@ -8,6 +8,9 @@
 ---@field refresh_every_n_prompts? number Number of user prompts after which to refresh the title (0 to disable)
 ---@field max_refreshes? number Maximum number of times to refresh the title (default: 3)
 ---@field format_title? fun(original_title: string):string a function that applies a custom transformation to the title.
+---@field language? string Optional language for generated titles
+---@field max_words? number Maximum number of words in generated titles (default: 5)
+---@field prompt? string|fun(ctx: { conversation: string, is_refresh: boolean, original_title?: string, max_words: number, language?: string }): string Custom prompt for title generation
 
 ---@class CodeCompanion.History.SummaryOpts
 ---@field create_summary_keymap? string | table Keymap to generate summary for current chat (default: "gcs")
@@ -22,12 +25,14 @@
 --- The tool options specified by the user
 ---@class CodeCompanion.History.MemoryTool.Opts
 ---@field default_num integer
+---@field project_only? boolean Restrict retrieved summaries to the current project root
 
 ---@class CodeCompanion.History.MemoryOpts
 ---@field auto_create_memories_on_summary_generation boolean Should vectorize summaries as they are created
 ---@field vectorcode_exe string VectorCode executable
 ---@field tool_name? string Tool name registered in CodeCompanion (default: "chat_history" to avoid colliding with built-in "memory")
 ---@field tool_opts CodeCompanion.History.MemoryTool.Opts
+---@field mount_to_native_memory? boolean Mount summaries dir into CodeCompanion's native `@{memory}` tool whitelist
 ---@field notify boolean whether to enable notification
 ---@field index_on_startup boolean whether to perform indexing when this plugin is loaded.
 
@@ -42,13 +47,14 @@
 ---@field picker? CodeCompanion.History.Pickers Picker to use (telescope, etc.)
 ---@field enable_logging? boolean Enable logging for history extension
 ---@field auto_save? boolean Automatically save the chat whenever it is updated
+---@field auto_save_filter? fun(chat: CodeCompanion.History.Chat): boolean Optional predicate to skip auto-saving specific chats
 ---@field save_chat_keymap? string | table Keymap to save the current chat
 ---@field save_chat_keymap_description? string Description for the save chat keymap (for which-key integration)
 ---@field expiration_days? number Number of days after which chats are automatically deleted (0 to disable)
 ---@field max_chats? number Maximum number of chats to retain (0 for unlimited)
 ---@field summary? CodeCompanion.History.SummaryOpts Summary-related options
 ---@field memory? CodeCompanion.History.MemoryOpts
----@field picker_keymaps? {rename?: table, delete?: table, duplicate?: table}
+---@field picker_keymaps? {rename?: table, delete?: table, duplicate?: table, toggle_scope?: table}
 ---@field dir_to_save? string|fun(): string Directory path (or resolver function) to save the chats
 ---@field chat_filter? fun(chat_data: CodeCompanion.History.ChatIndexData): boolean Filter function for browsing chats
 
@@ -107,6 +113,7 @@
 ---@field on_open fun(): nil
 ---@field on_rename fun(chat_data: CodeCompanion.History.EntryItem): nil
 ---@field on_duplicate? fun(chat_data: CodeCompanion.History.EntryItem): nil
+---@field on_toggle_scope? fun(): nil
 
 ---@class CodeCompanion.History.SummaryData
 ---@field summary_id string
