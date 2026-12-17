@@ -364,14 +364,19 @@ T["Message Filtering"]["excludes tool outputs when disabled"] = function()
                 {
                     role = "user",
                     content = "List files in directory",
-                    opts = { visible = true }
+                    opts = { visible = true },
+                },
+                {
+                    role = "llm",
+                    content = "Let me check the files for you.",
+                    opts = { visible = true },
                 },
                 {
                     role = "tool",
                     content = "file1.txt\nfile2.py",
-                    opts = { tag = "tool_output" }
-                }
-            }
+                    opts = { tag = "tool_output" },
+                },
+            },
         }
 
         -- Generate summary
@@ -387,11 +392,15 @@ T["Message Filtering"]["excludes tool outputs when disabled"] = function()
 
         return {
             completed = completed,
-            has_tool_output = user_prompt:find("file1.txt") ~= nil
+            has_summary = generated_summary ~= nil,
+            has_user_msg = user_prompt:find("List files in directory", 1, true) ~= nil,
+            has_tool_output = user_prompt:find("file1.txt", 1, true) ~= nil
         }
     ]])
 
     eq(true, result.completed)
+    eq(true, result.has_summary)
+    eq(true, result.has_user_msg)
     eq(false, result.has_tool_output) -- Tool output should be excluded
 end
 
@@ -822,7 +831,7 @@ T["Configuration"]["respects custom context size"] = function()
     ]])
 
     eq(true, result.completed)
-    eq(true, result.request_count >= 1) -- At least one request was made
+    eq(true, result.request_count > 1) -- Must actually chunk into multiple requests
     eq(true, result.has_summary)
     eq(true, result.final_summary_correct)
 end
@@ -1269,8 +1278,8 @@ T["Edge Cases"]["handles messages with nil or empty content"] = function()
         return {
             completed = completed,
             has_summary = generated_summary ~= nil,
-            has_valid_content = user_prompt:find("Valid message") ~= nil,
-            doesnt_have_empty = user_prompt:find("^User: $") == nil -- No empty user messages
+            has_valid_content = user_prompt:find("Valid message", 1, true) ~= nil,
+            doesnt_have_empty = user_prompt:find("User: \n", 1, true) == nil -- No empty user messages
         }
     ]])
 

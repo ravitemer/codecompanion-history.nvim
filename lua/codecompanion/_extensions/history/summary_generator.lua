@@ -127,9 +127,13 @@ function SummaryGenerator:_format_message_for_summary(msg)
 
     -- Handle user messages
     if msg.role == user_role or msg.role == "user" then
-        -- Include regular visible user messages
+        -- Include regular visible user messages (skip empty/whitespace-only placeholders)
         if msg.opts and msg.opts.visible == true then
-            return "User: " .. utils.extract_text_content(msg.content)
+            local content = utils.extract_text_content(msg.content)
+            if vim.trim(content) == "" then
+                return nil
+            end
+            return "User: " .. content
         end
 
         -- Include context items if enabled (supports both v20 msg.context.id and legacy opts.context_id/reference)
@@ -157,7 +161,7 @@ function SummaryGenerator:_format_message_for_summary(msg)
                 local tools_text = #tool_names > 0 and (" [Called tools: " .. table.concat(tool_names, ", ") .. "]")
                     or ""
                 return "Assistant: " .. content .. tools_text
-            else
+            elseif vim.trim(content) ~= "" then
                 return "Assistant: " .. content
             end
         end

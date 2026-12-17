@@ -256,10 +256,11 @@ T["Save Operations"]["saves complete chat"] = function()
             messages = chat_data.messages,
             settings = chat_data.settings,
             adapter = { name = chat_data.adapter },
-            refs = chat_data.refs,
-            tools = {
+            context_items = chat_data.refs,
+            tool_registry = {
                 schemas = chat_data.schemas,
-                in_use = chat_data.in_use
+                in_use = chat_data.in_use,
+                groups = {},
             },
             cycle = chat_data.cycle
         })

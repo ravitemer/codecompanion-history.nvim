@@ -356,7 +356,7 @@ T["Content Handling"]["truncates long messages"] = function()
             first_title = title_sequence[1],
             final_title = title_sequence[#title_sequence],
             prompt_length = #(test_title_gen.last_prompt or ""),
-            has_ellipsis = (test_title_gen.last_prompt or ""):find("...") ~= nil,
+            has_ellipsis = (test_title_gen.last_prompt or ""):find(" [truncated]", 1, true) ~= nil,
             completed = completed
         }
     ]])

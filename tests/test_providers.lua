@@ -43,15 +43,17 @@ T["Picker Resolution"]["should use resolved picker in history init"] = function(
         local History = require("codecompanion._extensions.history").History
         local pickers = require("codecompanion._extensions.history.pickers")
         
+        local tmp_dir = vim.fn.tempname() .. "-history-provider-test"
         -- Create history instance (simulating extension setup)
         local opts = {
             picker = pickers.history, -- This should be auto-resolved
-            dir_to_save = vim.fn.stdpath("data") .. "/test-history",
+            dir_to_save = tmp_dir,
             enable_logging = false,
             summary = {}
         }
         
         local history = History.new(opts)
+        vim.fn.delete(tmp_dir, "rf")
         
         return {
             picker_from_init = pickers.history,

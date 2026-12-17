@@ -984,11 +984,14 @@ function UI:create_chat(chat_data)
             local ok_title, title_ui = pcall(require, "codecompanion.interactions.chat.ui.title")
             local title_row
             if ok_title and title_ui and type(title_ui.add_title_line) == "function" and chat.ui then
-                title_row = title_ui.add_title_line(chat.ui, { lines = lines })
+                local ok_add, row = pcall(title_ui.add_title_line, chat.ui, { lines = lines })
+                if ok_add then
+                    title_row = row
+                end
             end
             chat.prompt:restore_lines({ lines = lines })
             if title_row and ok_title and title_ui and type(title_ui.mark) == "function" then
-                title_ui.mark(chat.ui, { row = title_row })
+                pcall(title_ui.mark, chat.ui, { row = title_row })
             end
             if chat.ui and chat.ui.cursor and type(chat.ui.follow) == "function" then
                 chat.ui.cursor.moved_by_user = false

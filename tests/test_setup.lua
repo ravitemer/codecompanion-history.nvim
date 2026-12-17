@@ -21,14 +21,21 @@ T = new_set({
                       delete_on_clearing_chat = false,
                       picker = "default", -- Use default picker to avoid telescope dependency
                       enable_logging = true,
-                      dir_to_save = vim.fn.stdpath("data") .. "/codecompanion-history-test",
+                      dir_to_save = vim.fn.tempname() .. "-history-setup-test",
                     }
                   }
                 }
               })
             ]])
         end,
-        post_case = function() end,
+        post_case = function()
+            child.lua([[
+              if codecompanion and codecompanion.extensions and codecompanion.extensions.history then
+                local loc = codecompanion.extensions.history.get_location()
+                if loc then vim.fn.delete(loc, "rf") end
+              end
+            ]])
+        end,
 
         post_once = child.stop,
     },

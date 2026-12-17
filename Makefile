@@ -2,7 +2,7 @@ all: format test docs
 
 format:
 	@echo Formatting...
-	@stylua tests/ lua/ -f ./stylua.toml
+	@stylua lua/ plugin/ tests/ -f ./stylua.toml
 
 test: deps
 	@echo Testing...
@@ -16,7 +16,7 @@ docs: deps/panvimdoc
 	@echo Generating Docs...
 	@pandoc \
 		--metadata="project:codecompanion-history" \
-		--metadata="vimversion:NVIM v0.8.0" \
+		--metadata="vimversion:NVIM v0.12.0" \
 		--metadata="titledatepattern:%Y %B %d" \
 		--metadata="toc:true" \
 		--metadata="incrementheadinglevelby:0" \
@@ -31,8 +31,8 @@ docs: deps/panvimdoc
 		scripts/vimdoc.md \
 		-o doc/codecompanion-history.txt
 
-deps: deps/plenary.nvim deps/codecompanion.nvim deps/nvim-treesitter deps/mini.nvim deps/panvimdoc
-	@echo Pulling...
+deps: deps/plenary.nvim deps/codecompanion.nvim deps/mini.nvim
+	@echo Dependencies ready.
 
 deps/plenary.nvim:
 	@mkdir -p deps
@@ -55,10 +55,6 @@ deps/codecompanion.nvim:
 force-update-codecompanion:
 	@rm -f deps/.codecompanion-timestamp
 	@make deps/codecompanion.nvim
-
-deps/nvim-treesitter:
-	@mkdir -p deps
-	git clone --filter=blob:none https://github.com/nvim-treesitter/nvim-treesitter.git $@
 
 deps/mini.nvim:
 	@mkdir -p deps
