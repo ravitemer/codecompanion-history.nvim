@@ -197,7 +197,7 @@ end
 ## ACP Adapters (Codex, Gemini CLI, Claude Code, etc.)
 
 - **Resuming Sessions:** `codecompanion-history.nvim` persists each ACP chat's `acp_session_id` and active ACP model (`config_options` / `_models`). When restored, it automatically calls `session/load` once connected and restores the saved model. If an agent does not support `session/load`, `_meta.sent` flags are cleared so prior messages are passed as context.
-- **Title & Summary Generation:** ACP adapters do not support background HTTP requests directly. Configure an HTTP adapter in `title_generation_opts.adapter` / `summary.generation_opts.adapter` (for example `adapter = "gemini"` or `adapter = "copilot"`), or rely on native ACP `session_info_update` titles.
+- **Title & Summary Generation:** ACP adapters do not support background HTTP requests directly. When `title_generation_opts.adapter` / `summary.generation_opts.adapter` is unset, `codecompanion-history.nvim` automatically falls back to a configured HTTP interaction adapter (`interactions.background` → `chat` → `inline` → `cmd`). In pure-ACP setups with no HTTP adapter configured, automatic title generation silently derives a clean title from the opening user message (and upgrades automatically if the ACP agent sends a native `session_info_update` title).
 
 ## Lua API
 

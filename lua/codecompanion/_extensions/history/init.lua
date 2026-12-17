@@ -19,6 +19,8 @@ local utils = require("codecompanion._extensions.history.utils")
 ---@field title_refresh_count integer? Number of times the title has been refreshed
 ---@field cwd string? Current working directory when chat was saved
 ---@field _syncing_title boolean? Internal guard against recursive CodeCompanionChatTitle events
+---@field _title_gen_failed string|boolean|nil Suppresses repeated auto-title error warnings for the same failing adapter
+---@field _auto_title_fallback boolean? True when title was derived from the first user message (pure-ACP fallback)
 
 ---@class CodeCompanion.History.Chat : CodeCompanion.Chat
 ---@field opts CodeCompanion.History.ChatArgs
@@ -325,6 +327,8 @@ function History:_setup_autocommands()
                 return
             end
             chat.opts.title = new_title
+            chat.opts._auto_title_fallback = nil
+            chat.opts._title_gen_failed = nil
             if self:_should_auto_save(chat) and has_conversation_messages(chat) then
                 self.storage:save_chat(chat)
             end
@@ -377,6 +381,7 @@ function History:_setup_autocommands()
                     self._title_requests[bufnr] = nil
 
                     if err then
+                        chat.opts._title_gen_failed = (chat.adapter and chat.adapter.name) or true
                         self.ui:check_and_update_summary_indicator(chat)
                         vim.notify("Failed to generate title: " .. tostring(err), vim.log.levels.WARN)
                         return
@@ -397,6 +402,7 @@ function History:_setup_autocommands()
                         end
 
                         chat.opts.title = generated_title
+                        chat.opts._title_gen_failed = nil
                         self.ui:sync_native_title(chat, generated_title)
                         self.ui:check_and_update_summary_indicator(chat)
 
@@ -447,6 +453,8 @@ function History:_setup_autocommands()
             -- Reset chat state
             chat.opts.title = nil
             chat.opts.title_refresh_count = 0
+            chat.opts._title_gen_failed = nil
+            chat.opts._auto_title_fallback = nil
             chat.opts.save_id = utils.generate_save_id()
             log:trace("Generated new save_id after clear: %s", chat.opts.save_id)
 
@@ -467,6 +475,8 @@ function History:refresh_title(chat)
         return
     end
     chat.opts = chat.opts or {}
+    chat.opts._title_gen_failed = nil
+    chat.opts._auto_title_fallback = nil
     local bufnr = chat.bufnr
     self:_cancel_title_request(bufnr)
 

@@ -398,4 +398,146 @@ function M.find_project_root(start_path)
     return root or start_path -- fallback to start_path if no root found
 end
 
+---Check whether a candidate adapter spec from CodeCompanion's config is a usable HTTP adapter
+---@param candidate string|table|function|nil
+---@param allow_default_copilot boolean
+---@return boolean
+local function is_usable_http_candidate(candidate, allow_default_copilot)
+    if not candidate then
+        return false
+    end
+
+    local cc_config = require("codecompanion.config")
+    local adapters_cfg = cc_config.adapters or {}
+    local http_cfg = adapters_cfg.http or {}
+    local acp_cfg = adapters_cfg.acp or {}
+
+    if type(candidate) == "function" then
+        return true
+    end
+
+    if type(candidate) == "table" then
+        if candidate.type == "acp" then
+            return false
+        end
+        if candidate.type == "http" then
+            return true
+        end
+        local name = candidate.name
+        if type(name) ~= "string" or name == "" then
+            return false
+        end
+        if acp_cfg[name] and not http_cfg[name] then
+            return false
+        end
+        return http_cfg[name] ~= nil
+    end
+
+    if type(candidate) ~= "string" or candidate == "" then
+        return false
+    end
+
+    -- Reject known ACP adapters
+    if acp_cfg[candidate] and not http_cfg[candidate] then
+        return false
+    end
+
+    local entry = http_cfg[candidate]
+    if entry == nil then
+        return false
+    end
+
+    -- Built-in `"copilot"` is CodeCompanion's default for every interaction slot; only use it when explicitly
+    -- customized, or when presets are enabled and the slot itself signals active usage (chat.adapter / enabled bg).
+    if candidate == "copilot" then
+        local has_extend = type(http_cfg.extend) == "table" and http_cfg.extend.copilot ~= nil
+        local is_explicit_custom = type(entry) == "function" or type(entry) == "table" or has_extend
+        if is_explicit_custom then
+            return true
+        end
+        local show_presets = not (http_cfg.opts and http_cfg.opts.show_presets == false)
+        return show_presets and allow_default_copilot
+    end
+
+    return true
+end
+
+---Resolve an HTTP adapter and settings for background history tasks (title or summary generation).
+---When the active chat uses an ACP adapter and no explicit override is set, automatically falls back to
+---a configured HTTP interaction adapter (background -> chat -> inline -> cmd).
+---@param chat CodeCompanion.History.Chat
+---@param opts? { adapter?: string|table|function, model?: string }
+---@param purpose string Human-readable task name (e.g. "title generation", "summary generation")
+---@return CodeCompanion.HTTPAdapter|nil adapter
+---@return table|nil target_settings
+---@return string|nil error_msg
+---@return string|nil error_code
+function M.resolve_http_adapter(chat, opts, purpose)
+    opts = opts or {}
+    local adapters = require("codecompanion.adapters")
+
+    -- 1. Explicit adapter override in extension opts
+    if opts.adapter then
+        local ok, resolved = pcall(adapters.resolve, opts.adapter)
+        if not ok or not resolved then
+            return nil,
+                nil,
+                string.format("Failed to resolve adapter '%s': %s", tostring(opts.adapter), tostring(resolved)),
+                "resolve_failed"
+        end
+        if resolved.type == "acp" then
+            return nil,
+                nil,
+                string.format(
+                    "ACP adapters are not supported for %s. Configure an HTTP-based adapter in opts.",
+                    purpose
+                ),
+                "acp_explicit_override"
+        end
+        return vim.deepcopy(resolved), (opts.model and { model = opts.model } or nil), nil, nil
+    end
+
+    -- 2. Active chat already uses an HTTP adapter
+    if chat and chat.adapter and chat.adapter.type ~= "acp" then
+        local target_settings = opts.model and { model = opts.model }
+            or (chat.settings and vim.deepcopy(chat.settings) or nil)
+        return vim.deepcopy(chat.adapter), target_settings, nil, nil
+    end
+
+    -- 3. Chat uses an ACP adapter (or has no adapter): fall back to a configured HTTP interaction adapter
+    local cc_config = require("codecompanion.config")
+    local interactions = cc_config.interactions or {}
+    local bg = interactions.background or {}
+    local bg_enabled = type(bg.chat) == "table" and type(bg.chat.opts) == "table" and bg.chat.opts.enabled == true
+
+    local candidates = {
+        { spec = bg.adapter, allow_default_copilot = bg_enabled },
+        { spec = interactions.chat and interactions.chat.adapter, allow_default_copilot = true },
+        { spec = interactions.inline and interactions.inline.adapter, allow_default_copilot = false },
+        { spec = interactions.cmd and interactions.cmd.adapter, allow_default_copilot = false },
+    }
+
+    for _, cand in ipairs(candidates) do
+        if is_usable_http_candidate(cand.spec, cand.allow_default_copilot) then
+            local ok, resolved = pcall(adapters.resolve, cand.spec)
+            if ok and type(resolved) == "table" and resolved.type ~= "acp" then
+                local target_settings = opts.model and { model = opts.model } or nil
+                return vim.deepcopy(resolved), target_settings, nil, nil
+            end
+        end
+    end
+
+    if not chat or not chat.adapter then
+        return nil, nil, "No adapter available on chat for " .. purpose, "no_adapter"
+    end
+
+    return nil,
+        nil,
+        string.format(
+            "ACP adapters are not supported for %s and no configured HTTP adapter was found. Configure an HTTP-based adapter in opts.",
+            purpose
+        ),
+        "acp_no_http_fallback"
+end
+
 return M

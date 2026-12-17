@@ -20,6 +20,7 @@ All notable changes to `codecompanion-history.nvim` are documented in this file.
 - **ACP Session & Model Persistence:**
   - Saves and resumes `acp_session_id` via ACP `session/load`, restores ACP models via v20 `config_options` (and legacy `_models`), and clears `_meta.sent` as a context fallback for agents without `loadSession` (#63, #73, #74, #75).
   - Cleanly disconnects booting ACP connections on `continue_last_chat` (#78).
+  - Automatically resolves a configured HTTP fallback adapter (`interactions.background` → `chat` → `inline` → `cmd`) for ACP title and summary generation, silently deriving a first-message fallback title in pure-ACP setups and deduplicating repeated title error warnings.
 - **Pickers & Navigation:**
   - Added `mini.pick` picker adapter (`picker = "mini"`) for full 5-picker parity with CodeCompanion.
   - Added live **Project / All Chats** scope toggle (`p` / `<M-p>`, `picker_keymaps.toggle_scope`) across Telescope, Snacks, fzf-lua, and `mini.pick`.

@@ -84,7 +84,9 @@ function TelescopePicker:browse()
                         return
                     end
                     actions.close(prompt_bufnr)
-                    self.config.handlers.on_toggle_scope()
+                    vim.schedule(function()
+                        self.config.handlers.on_toggle_scope()
+                    end)
                 end
 
                 actions.select_default:replace(function()

@@ -86,6 +86,29 @@ function TitleGenerator:_count_user_messages(chat)
     return count
 end
 
+---Derive a clean, single-line fallback title from the first user message when no HTTP adapter is available
+---@param raw string
+---@param max_chars? number
+---@return string|nil
+local function make_fallback_title(raw, max_chars)
+    max_chars = max_chars or 50
+    local text = vim.trim((raw or ""):gsub("[\r\n\t]+", " "):gsub("%s+", " "))
+    -- Strip common leading markdown heading/list/quote markers
+    text = vim.trim(text:gsub("^[#>*-]+%s*", ""))
+    if text == "" then
+        return nil
+    end
+    if vim.fn.strchars(text) <= max_chars then
+        return text
+    end
+    local truncated = vim.fn.strcharpart(text, 0, max_chars)
+    local boundary = truncated:match("^(.*)%s+%S*$")
+    if boundary and vim.fn.strchars(boundary) >= math.floor(max_chars / 2) then
+        truncated = boundary
+    end
+    return vim.trim(truncated) .. "…"
+end
+
 ---Check if title should be generated or refreshed
 ---@param chat CodeCompanion.History.Chat
 ---@return boolean should_generate, boolean is_refresh
@@ -95,7 +118,20 @@ function TitleGenerator:should_generate(chat)
     end
 
     if not get_existing_title(chat) then
+        -- Do not repeatedly retry and spam warnings on every prompt after a failure for the same adapter
+        local failed_for = chat.opts and chat.opts._title_gen_failed
+        if failed_for ~= nil then
+            local current_adapter = (chat.adapter and chat.adapter.name) or true
+            if failed_for == current_adapter then
+                return false, false
+            end
+        end
         return true, false
+    end
+
+    -- Pure-ACP chats using a local fallback title should not run periodic LLM refreshes
+    if chat.opts and chat.opts._auto_title_fallback then
+        return false, false
     end
 
     local refresh_opts = self.opts.title_generation_opts or {}
@@ -158,6 +194,7 @@ function TitleGenerator:generate(chat, callback, is_refresh, generate_opts)
 
     -- Extract conversation content BEFORE emitting UI feedback so empty/invalid chats don't flash "Deciding title..."
     local conversation_context = ""
+    local first_user_text = nil
 
     if is_refresh then
         -- For refreshes, use recent conversation (last 6 messages or all if fewer)
@@ -191,11 +228,44 @@ function TitleGenerator:generate(chat, callback, is_refresh, generate_opts)
         end
 
         local content = vim.trim(utils.extract_text_content(first_user_msg.content))
+        first_user_text = content
         content = utils.truncate_utf8(content, 1000, " [truncated]")
         conversation_context = "User: " .. content
     end
 
     conversation_context = utils.truncate_utf8(conversation_context, 10000, "\n[conversation truncated]")
+
+    local gen_opts = self.opts.title_generation_opts or {}
+
+    -- For ACP chats, pre-resolve an HTTP fallback adapter BEFORE emitting UI feedback.
+    -- If none exists during automatic generation, silently fall back to a clean first-message title
+    -- instead of flashing "Deciding title..." and spamming warnings on every prompt.
+    local pre_resolved = nil
+    if chat.adapter and chat.adapter.type == "acp" then
+        local resolved_adapter, resolved_settings, resolve_err, resolve_code =
+            utils.resolve_http_adapter(chat, gen_opts, "title generation")
+        if resolved_adapter then
+            log:debug(
+                "Chat uses ACP adapter '%s'; using HTTP adapter '%s' for title generation",
+                tostring(chat.adapter.name),
+                tostring(resolved_adapter.name)
+            )
+            pre_resolved = { adapter = resolved_adapter, settings = resolved_settings }
+        elseif not force and resolve_code == "acp_no_http_fallback" then
+            log:debug("Skipping LLM title generation for ACP chat (no configured HTTP fallback adapter)")
+            if is_refresh then
+                callback(nil)
+            else
+                chat.opts = chat.opts or {}
+                chat.opts._auto_title_fallback = true
+                callback(make_fallback_title(first_user_text or ""))
+            end
+            return nil
+        else
+            callback(nil, resolve_err)
+            return nil
+        end
+    end
 
     -- Show appropriate feedback only after all validations succeed
     if is_refresh then
@@ -211,7 +281,6 @@ function TitleGenerator:generate(chat, callback, is_refresh, generate_opts)
     )
 
     -- Create prompt for title generation (supports custom prompt, language, and max_words — Issue #70)
-    local gen_opts = self.opts.title_generation_opts or {}
     local max_words = tonumber(gen_opts.max_words) or 5
     local language = type(gen_opts.language) == "string" and vim.trim(gen_opts.language) ~= "" and gen_opts.language
         or nil
@@ -268,7 +337,7 @@ Title:]],
         )
     end
 
-    return self:_make_adapter_request(chat, prompt, callback)
+    return self:_make_adapter_request(chat, prompt, callback, pre_resolved)
 end
 
 ---Clean up a generated title string
@@ -283,53 +352,21 @@ local function clean_generated_title(raw)
     return vim.trim(title)
 end
 
----Resolve the adapter and settings for a background history request (title or summary)
----@param chat CodeCompanion.History.Chat
----@param opts table
----@return CodeCompanion.HTTPAdapter|nil adapter
----@return table|nil settings
----@return string|nil error_msg
-local function resolve_request_adapter(chat, opts, purpose)
-    local adapters = require("codecompanion.adapters")
-    local adapter
-    local target_settings
-
-    if opts.adapter then
-        local ok, resolved = pcall(adapters.resolve, opts.adapter)
-        if not ok or not resolved then
-            return nil,
-                nil,
-                string.format("Failed to resolve adapter '%s': %s", tostring(opts.adapter), tostring(resolved))
-        end
-        adapter = vim.deepcopy(resolved)
-        -- When overriding adapter, do NOT leak the original chat adapter's settings
-        target_settings = opts.model and { model = opts.model } or nil
-    else
-        if not chat.adapter then
-            return nil, nil, "No adapter available on chat for " .. purpose
-        end
-        adapter = vim.deepcopy(chat.adapter)
-        target_settings = opts.model and { model = opts.model } or vim.deepcopy(chat.settings)
-    end
-
-    if adapter.type == "acp" then
-        return nil,
-            nil,
-            string.format("ACP adapters are not supported for %s. Configure an HTTP-based adapter in opts.", purpose)
-    end
-
-    return adapter, target_settings, nil
-end
-
 ---@param chat CodeCompanion.History.Chat
 ---@param prompt string
 ---@param callback fun(title: string|nil, error_msg?: string|nil)
+---@param pre_resolved? { adapter: CodeCompanion.HTTPAdapter, settings: table|nil }
 ---@return table|nil request_handle
-function TitleGenerator:_make_adapter_request(chat, prompt, callback)
+function TitleGenerator:_make_adapter_request(chat, prompt, callback, pre_resolved)
     log:trace("Making adapter request for title generation")
     local opts = self.opts.title_generation_opts or {}
 
-    local adapter, target_settings, resolve_err = resolve_request_adapter(chat, opts, "title generation")
+    local adapter, target_settings, resolve_err
+    if pre_resolved and pre_resolved.adapter then
+        adapter, target_settings = pre_resolved.adapter, pre_resolved.settings
+    else
+        adapter, target_settings, resolve_err = utils.resolve_http_adapter(chat, opts, "title generation")
+    end
     if not adapter then
         return callback(nil, resolve_err)
     end

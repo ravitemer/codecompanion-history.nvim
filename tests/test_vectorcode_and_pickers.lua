@@ -209,6 +209,8 @@ T["Pickers"]["SnacksPicker handles nil/false keymaps without crashing and does n
         }
         local SnacksPicker = require("codecompanion._extensions.history.pickers.snacks")
         local orig_item = { save_id = "c1", title = "Chat 1", updated_at = os.time() }
+        local toggle_called = false
+        local closed = false
         local picker = SnacksPicker:new({
             title = "Saved Chats",
             item_type = "chat",
@@ -225,21 +227,55 @@ T["Pickers"]["SnacksPicker handles nil/false keymaps without crashing and does n
                 on_delete = function() end,
                 on_rename = function() end,
                 on_duplicate = function() end,
-                on_toggle_scope = function() end,
+                on_toggle_scope = function() toggle_called = true end,
             },
         })
         picker:browse()
+        -- Verify toggle_scope closes picker first and schedules reopening
+        pick_opts.actions.toggle_scope({ close = function() closed = true end })
+        local sync_toggled = toggle_called
+        vim.wait(100, function() return toggle_called end)
+
+        -- Also verify identical n/i keymaps (e.g. duplicate = { n = "<C-y>", i = "<C-y>" }) preserve both modes
+        local same_key_opts = nil
+        package.loaded["snacks.picker"] = {
+            pick = function(opts) same_key_opts = opts end,
+        }
+        SnacksPicker:new({
+            title = "Saved Chats",
+            item_type = "chat",
+            items = { orig_item },
+            keymaps = { duplicate = { n = "<C-y>", i = "<C-y>" } },
+            handlers = {
+                on_select = function() end,
+                on_preview = function() return {} end,
+                on_delete = function() end,
+                on_rename = function() end,
+                on_duplicate = function() end,
+            },
+        }):browse()
+
         return {
             orig_unmutated = orig_item.file == nil,
             has_n_delete = pick_opts.win.input.keys["d"] ~= nil and pick_opts.win.list.keys["d"] ~= nil,
             no_i_on_list = pick_opts.win.list.keys["<C-y>"] == nil,
             has_toggle = pick_opts.win.input.keys["p"] ~= nil and pick_opts.win.input.keys["<M-p>"] ~= nil,
+            toggle_mp_modes = pick_opts.win.input.keys["<M-p>"].mode,
+            toggle_mp_on_list = pick_opts.win.list.keys["<M-p>"] ~= nil,
+            closed_before_reopen = closed == true and sync_toggled == false and toggle_called == true,
+            same_key_modes = same_key_opts.win.input.keys["<C-y>"].mode,
+            same_key_on_list = same_key_opts.win.list.keys["<C-y>"] ~= nil,
         }
     ]])
     eq(true, res.orig_unmutated)
     eq(true, res.has_n_delete)
     eq(true, res.no_i_on_list)
     eq(true, res.has_toggle)
+    eq({ "i", "n" }, res.toggle_mp_modes)
+    eq(true, res.toggle_mp_on_list)
+    eq(true, res.closed_before_reopen)
+    eq({ "n", "i" }, res.same_key_modes)
+    eq(true, res.same_key_on_list)
 end
 
 T["Pickers"]["FzfluaPicker decodes titles containing nbsp and handles disabled keymaps safely"] = function()

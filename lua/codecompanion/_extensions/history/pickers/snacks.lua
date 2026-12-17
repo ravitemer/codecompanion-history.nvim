@@ -13,12 +13,26 @@ function SnacksPicker:browse()
         if type(km) ~= "table" then
             return
         end
-        if type(km.n) == "string" and km.n ~= "" then
+        local has_n = type(km.n) == "string" and km.n ~= ""
+        local has_i = type(km.i) == "string" and km.i ~= ""
+        if has_n and has_i and km.n == km.i then
+            input_keys[km.n] = { action_name, mode = { "n", "i" } }
+            list_keys[km.n] = { action_name, mode = "n" }
+            return
+        end
+        if has_n then
             input_keys[km.n] = { action_name, mode = "n" }
             list_keys[km.n] = { action_name, mode = "n" }
         end
-        if type(km.i) == "string" and km.i ~= "" then
-            input_keys[km.i] = { action_name, mode = "i" }
+        if has_i then
+            -- Also bind km.i in normal/list modes unless normal mode was explicitly disabled (`n = false`),
+            -- so Snacks' default `<a-p>` (toggle_preview) / `<a-d>` (inspect) don't hijack it outside insert mode.
+            if km.n == false then
+                input_keys[km.i] = { action_name, mode = "i" }
+            else
+                input_keys[km.i] = { action_name, mode = { "i", "n" } }
+                list_keys[km.i] = { action_name, mode = "n" }
+            end
         end
     end
 
@@ -103,7 +117,9 @@ function SnacksPicker:browse()
                     return
                 end
                 picker:close()
-                self.config.handlers.on_toggle_scope()
+                vim.schedule(function()
+                    self.config.handlers.on_toggle_scope()
+                end)
             end,
         },
         win = {

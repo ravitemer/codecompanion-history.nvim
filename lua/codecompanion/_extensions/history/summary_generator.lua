@@ -338,31 +338,15 @@ function SummaryGenerator:_make_adapter_request(chat, system_prompt, user_prompt
 
     local opts = self.generation_opts
     local adapters = require("codecompanion.adapters")
-    local adapter
-    local target_settings
-
-    if opts.adapter then
-        local ok, resolved = pcall(adapters.resolve, opts.adapter)
-        if not ok or not resolved then
-            return callback(
-                nil,
-                string.format("Failed to resolve adapter '%s': %s", tostring(opts.adapter), tostring(resolved))
-            )
-        end
-        adapter = vim.deepcopy(resolved)
-        target_settings = opts.model and { model = opts.model } or nil
-    else
-        if not chat.adapter then
-            return callback(nil, "No adapter available on chat for summary generation")
-        end
-        adapter = vim.deepcopy(chat.adapter)
-        target_settings = opts.model and { model = opts.model } or vim.deepcopy(chat.settings)
+    local adapter, target_settings, resolve_err = utils.resolve_http_adapter(chat, opts, "summary generation")
+    if not adapter then
+        return callback(nil, resolve_err)
     end
-
-    if adapter.type == "acp" then
-        return callback(
-            nil,
-            "ACP adapters are not supported for summary generation. Configure `summary.generation_opts.adapter` to use an HTTP-based adapter."
+    if chat.adapter and chat.adapter.type == "acp" then
+        log:debug(
+            "Chat uses ACP adapter '%s'; using HTTP adapter '%s' for summary generation",
+            tostring(chat.adapter.name),
+            tostring(adapter.name)
         )
     end
 

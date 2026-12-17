@@ -180,8 +180,13 @@ and `project_root`.
   saved and restored automatically via `session/load` once connected.
 - If an ACP agent does not support `session/load`, `_meta.sent` flags are
   cleared on restore so prior messages are passed as context.
-- For title/summary generation with ACP chats, configure an HTTP adapter in
-  `title_generation_opts.adapter` / `summary.generation_opts.adapter`.
+- For title/summary generation with ACP chats, `codecompanion-history.nvim`
+  automatically falls back to a configured HTTP interaction adapter
+  (`interactions.background` -> `chat` -> `inline` -> `cmd`), or you can
+  explicitly set `title_generation_opts.adapter` / `summary.generation_opts.adapter`.
+  In pure-ACP setups with no HTTP adapter, automatic title generation silently
+  derives a clean title from the first user message (upgrading if the agent
+  later sends a native `session_info_update` title).
 
 ==============================================================================
 7. Lua API                                         *codecompanion-history-api*

@@ -410,4 +410,168 @@ T["Title & Summary v20"]["summary generator formats v20 tools/context and omits 
     eq("Tool Result: file contents here", res.tool_out)
 end
 
+T["Title & Summary v20"]["ACP chat automatically falls back to configured HTTP adapter for title and summary"] = function()
+    local res = child.lua([[
+        local cc_config = require("codecompanion.config").config
+        local adapters = require("codecompanion.adapters")
+        local orig_resolve = adapters.resolve
+
+        -- Simulate user with show_presets=false, custom gemini HTTP adapter, default untouched copilot in background
+        cc_config.adapters.http.opts.show_presets = false
+        cc_config.adapters.http.gemini = function()
+            return { name = "gemini", type = "http" }
+        end
+        cc_config.interactions.background.adapter = "copilot"
+        cc_config.interactions.background.chat.opts.enabled = false
+        cc_config.interactions.chat.adapter = "gemini"
+
+        adapters.resolve = function(spec)
+            local name = type(spec) == "table" and spec.name or spec
+            return { name = name, type = name == "codex" and "acp" or "http" }
+        end
+
+        local bg_adapters = {}
+        package.loaded["codecompanion.interactions.background"] = {
+            new = function(args)
+                table.insert(bg_adapters, args.adapter.name)
+                return {
+                    ask = function(_, _, opts)
+                        opts.on_done({ status = "success", output = { content = "ACP Generated Output" } })
+                    end,
+                }
+            end,
+        }
+
+        local TG = require("codecompanion._extensions.history.title_generator")
+        local SG = require("codecompanion._extensions.history.summary_generator")
+        local tg = TG.new({ auto_generate_title = true, title_generation_opts = {} })
+        local sg = SG.new({ summary = { generation_opts = {} } })
+
+        local acp_chat = {
+            opts = { save_id = "acp_chat_1" },
+            adapter = { name = "codex", type = "acp" },
+            messages = {
+                { role = "user", content = "Explain Lua metatables", opts = { visible = true } },
+                { role = "llm", content = "Metatables customize table behavior.", opts = { visible = true } },
+                { role = "user", content = "Give an example", opts = { visible = true } },
+            },
+        }
+
+        local got_title, title_err
+        tg:generate(acp_chat, function(t, err)
+            if t ~= "Deciding title..." then
+                got_title, title_err = t, err
+            end
+        end)
+
+        local got_summary, summary_err
+        sg:generate(acp_chat, function(sum, err)
+            got_summary, summary_err = sum, err
+        end)
+
+        -- Also check that explicit background.adapter takes priority over chat.adapter
+        cc_config.adapters.http.openai = function()
+            return { name = "openai", type = "http" }
+        end
+        cc_config.interactions.background.adapter = "openai"
+        local utils = require("codecompanion._extensions.history.utils")
+        local bg_preferred = utils.resolve_http_adapter(acp_chat, {}, "title generation")
+
+        adapters.resolve = orig_resolve
+
+        return {
+            got_title = got_title,
+            title_err = title_err,
+            got_summary = got_summary and got_summary.content,
+            summary_err = summary_err,
+            bg_adapters = bg_adapters,
+            bg_preferred_name = bg_preferred and bg_preferred.name,
+        }
+    ]])
+    eq("ACP Generated Output", res.got_title)
+    eq(nil, res.title_err)
+    eq("ACP Generated Output", res.got_summary)
+    eq(nil, res.summary_err)
+    eq({ "gemini", "gemini" }, res.bg_adapters)
+    eq("openai", res.bg_preferred_name)
+end
+
+T["Title & Summary v20"]["pure-ACP setup uses silent fallback title without warning spam and reports error on force"] = function()
+    local res = child.lua([[
+        local cc_config = require("codecompanion.config").config
+        -- Simulate pure-ACP user: chat.adapter is ACP, background/inline/cmd left at untouched copilot default
+        cc_config.adapters.http.opts.show_presets = true
+        cc_config.adapters.http.copilot = "copilot"
+        cc_config.interactions.chat.adapter = "codex"
+        cc_config.interactions.background.adapter = "copilot"
+        cc_config.interactions.background.chat.opts.enabled = false
+        cc_config.interactions.inline.adapter = "copilot"
+        cc_config.interactions.cmd.adapter = "copilot"
+
+        local TG = require("codecompanion._extensions.history.title_generator")
+        local tg = TG.new({
+            auto_generate_title = true,
+            title_generation_opts = { refresh_every_n_prompts = 1, max_refreshes = 3 },
+        })
+
+        local chat = {
+            opts = {},
+            adapter = { name = "codex", type = "acp" },
+            messages = {
+                { role = "user", content = "# Help me debug the Snacks picker keymap in Neovim right now please" },
+            },
+        }
+
+        local events = {}
+        local auto_err = nil
+        tg:generate(chat, function(t, err)
+            table.insert(events, t)
+            auto_err = err
+        end)
+        chat.opts.title = events[#events]
+
+        -- Subsequent prompts must NOT trigger periodic LLM refresh on fallback title
+        local should_refresh = tg:should_generate(chat)
+
+        -- Explicit manual refresh (force=true) MUST report the helpful error
+        local force_title, force_err
+        tg:generate(chat, function(t, err)
+            force_title, force_err = t, err
+        end, true, { force = true })
+
+        -- Anti-spam guard: failed initial generation suppresses retries for same adapter, re-enables on adapter switch
+        local failing_chat = {
+            opts = { _title_gen_failed = "gemini" },
+            adapter = { name = "gemini", type = "http" },
+            messages = { { role = "user", content = "hi" } },
+        }
+        local retry_same = tg:should_generate(failing_chat)
+        failing_chat.adapter = { name = "openai", type = "http" }
+        local retry_switched = tg:should_generate(failing_chat)
+
+        return {
+            event_count = #events,
+            no_deciding_flash = events[1] ~= "Deciding title...",
+            fallback_title = events[1],
+            auto_err = auto_err,
+            marked_fallback = chat.opts._auto_title_fallback == true,
+            should_refresh = should_refresh,
+            force_title = force_title,
+            force_has_err = type(force_err) == "string" and force_err:find("ACP adapters", 1, true) ~= nil,
+            retry_same = retry_same,
+            retry_switched = retry_switched,
+        }
+    ]])
+    eq(1, res.event_count)
+    eq(true, res.no_deciding_flash)
+    eq("Help me debug the Snacks picker keymap in Neovim…", res.fallback_title)
+    eq(nil, res.auto_err)
+    eq(true, res.marked_fallback)
+    eq(false, res.should_refresh)
+    eq(nil, res.force_title)
+    eq(true, res.force_has_err)
+    eq(false, res.retry_same)
+    eq(true, res.retry_switched)
+end
+
 return T
