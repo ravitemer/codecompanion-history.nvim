@@ -4,6 +4,8 @@
 ---@field title_generator CodeCompanion.History.TitleGenerator
 ---@field ui CodeCompanion.History.UI
 ---@field should_load_last_chat boolean
+---@field _title_requests table<number, { token: number, handle?: table }>
+---@field _summary_in_progress table<number, boolean>
 ---@field new fun(opts: CodeCompanion.History.Opts): CodeCompanion.History
 local History = {}
 local log = require("codecompanion._extensions.history.log")
@@ -16,6 +18,7 @@ local utils = require("codecompanion._extensions.history.utils")
 ---@field title string?
 ---@field title_refresh_count integer? Number of times the title has been refreshed
 ---@field cwd string? Current working directory when chat was saved
+---@field _syncing_title boolean? Internal guard against recursive CodeCompanionChatTitle events
 
 ---@class CodeCompanion.History.Chat : CodeCompanion.Chat
 ---@field opts CodeCompanion.History.ChatArgs
@@ -98,6 +101,7 @@ local default_opts = {
     memory = {
         auto_create_memories_on_summary_generation = true,
         vectorcode_exe = "vectorcode",
+        tool_name = "chat_history",
         tool_opts = { default_num = 10 },
         notify = true,
         index_on_startup = false,
@@ -105,9 +109,6 @@ local default_opts = {
     ---Filter function for browsing chats (defaults to show all chats)
     chat_filter = nil,
 }
-
----@type CodeCompanion.History|nil
-local history_instance
 
 ---@class CodeCompanion.History
 ---@param opts CodeCompanion.History.Opts
@@ -121,6 +122,8 @@ function History.new(opts)
     history.title_generator = require("codecompanion._extensions.history.title_generator").new(opts)
     history.ui = require("codecompanion._extensions.history.ui").new(opts, history.storage, history.title_generator)
     history.should_load_last_chat = opts.continue_last_chat
+    history._title_requests = {}
+    history._summary_in_progress = {}
 
     -- Setup commands
     history:_create_commands()
@@ -143,24 +146,61 @@ function History:_create_commands()
     })
 end
 
+---Cancel any in-flight title request for a chat buffer
+---@param bufnr number
+function History:_cancel_title_request(bufnr)
+    local active = self._title_requests[bufnr]
+    if active then
+        if active.handle and type(active.handle.cancel) == "function" then
+            pcall(active.handle.cancel, active.handle)
+        end
+        self._title_requests[bufnr] = nil
+    end
+end
+
+---Check whether a chat has at least one non-system conversation message worth persisting
+---@param chat CodeCompanion.History.Chat
+---@return boolean
+local function has_conversation_messages(chat)
+    local cc_config = require("codecompanion.config")
+    local system_role = cc_config.constants.SYSTEM_ROLE
+    for _, msg in ipairs(chat.messages or {}) do
+        if msg.role ~= system_role and not (msg.opts and msg.opts.visible == false) then
+            if vim.trim(utils.extract_text_content(msg.content)) ~= "" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function History:_setup_autocommands()
     local group = vim.api.nvim_create_augroup("CodeCompanionHistory", { clear = true })
-    -- util.fire("ChatCreated", { bufnr = self.bufnr, from_prompt_library = self.from_prompt_library, id = self.id })
+    self._augroup = group
+
     vim.api.nvim_create_autocmd("User", {
         pattern = "CodeCompanionChatCreated",
         group = group,
         callback = vim.schedule_wrap(function(opts)
-            -- data = {
-            --   bufnr = 5,
-            --   from_prompt_library = false,
-            --   id = 7463137
-            -- },
             log:trace("Chat created event received")
             local chat_module = require("codecompanion.interactions.chat")
-            local bufnr = opts.data.bufnr
-            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat]]
+            local bufnr = opts.data and opts.data.bufnr
+            if not bufnr then
+                return
+            end
+            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat?]]
+            if not chat then
+                return
+            end
 
-            if self.should_load_last_chat then
+            chat.opts = chat.opts or {}
+
+            -- Don't replace chats created from prompt library or restored from history
+            if
+                self.should_load_last_chat
+                and not (opts.data and opts.data.from_prompt_library)
+                and not chat.opts.save_id
+            then
                 log:trace("Attempting to load last chat")
                 self.should_load_last_chat = false
                 local last_saved_chat = self.storage:get_last_chat(self.opts.chat_filter)
@@ -171,48 +211,76 @@ function History:_setup_autocommands()
                     return
                 end
             end
-            -- Set initial buffer title
-            if chat.opts.title then
-                log:trace("Setting existing chat title: %s", chat.opts.title)
-                self.ui:update_chat_title(chat) -- Use new method
-            else
-                --set title to tell that this is a auto saving chat
-                self.ui:update_chat_title(chat) -- Use new method
+
+            -- Sync native chat.title if present
+            if (not chat.opts.title or chat.opts.title == "") and chat.title and chat.title ~= "" then
+                chat.opts.title = chat.title
             end
 
-            --Check if custom save_id exists, else generate
+            -- Check if custom save_id exists, else generate
             if not chat.opts.save_id then
                 chat.opts.save_id = tostring(os.time())
                 log:trace("Generated new save_id: %s", chat.opts.save_id)
             end
 
-            -- Check for existing summary and update indicator
+            -- Update title and summary indicator
             self.ui:check_and_update_summary_indicator(chat)
-
-            -- self:_subscribe_to_chat(chat)
         end),
     })
+
+    -- Save once per completed turn (`CodeCompanionChatDone` fires after all tool loops finish)
+    -- and on close if the chat has conversation content.
     vim.api.nvim_create_autocmd("User", {
-        pattern = "CodeCompanion*Finished",
+        pattern = { "CodeCompanionChatDone", "CodeCompanionChatClosed" },
         group = group,
         callback = vim.schedule_wrap(function(opts)
-            if not self.opts.auto_save then
+            local bufnr = opts.data and opts.data.bufnr
+            if opts.match == "CodeCompanionChatClosed" and bufnr then
+                self:_cancel_title_request(bufnr)
+                self._summary_in_progress[bufnr] = nil
+            end
+
+            if not self.opts.auto_save or not bufnr then
                 return
             end
-            if opts.match == "CodeCompanionRequestFinished" or opts.match == "CodeCompanionToolsFinished" then
-                log:trace("Chat %s event received for %s", opts.match, opts.data.interaction)
-                if opts.match == "CodeCompanionRequestFinished" and opts.data.interaction ~= "chat" then
-                    return log:trace("Skipping RequestFinished event received for non-chat interaction")
-                end
-                local chat_module = require("codecompanion.interactions.chat")
-                local bufnr = opts.data.bufnr
-                if not bufnr then
-                    return log:trace("No bufnr found in event data")
-                end
-                local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat]]
-                if chat then
-                    self.storage:save_chat(chat)
-                end
+
+            log:trace("Chat %s event received", opts.match)
+            local chat_module = require("codecompanion.interactions.chat")
+            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat?]]
+            if not chat then
+                return
+            end
+
+            if opts.match == "CodeCompanionChatClosed" and not has_conversation_messages(chat) then
+                return
+            end
+
+            self.storage:save_chat(chat)
+        end),
+    })
+
+    -- Keep history title in sync whenever CodeCompanion sets a title natively (chat_make_title, /rename, ACP)
+    vim.api.nvim_create_autocmd("User", {
+        pattern = "CodeCompanionChatTitle",
+        group = group,
+        callback = vim.schedule_wrap(function(opts)
+            local bufnr = opts.data and opts.data.bufnr
+            local new_title = opts.data and opts.data.title
+            if not bufnr or not new_title or new_title == "" then
+                return
+            end
+            local chat_module = require("codecompanion.interactions.chat")
+            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat?]]
+            if not chat then
+                return
+            end
+            chat.opts = chat.opts or {}
+            if chat.opts._syncing_title or chat.opts.title == new_title then
+                return
+            end
+            chat.opts.title = new_title
+            if self.opts.auto_save and has_conversation_messages(chat) then
+                self.storage:save_chat(chat)
             end
         end),
     })
@@ -223,44 +291,80 @@ function History:_setup_autocommands()
         callback = vim.schedule_wrap(function(opts)
             log:trace("Chat submitted event received")
             local chat_module = require("codecompanion.interactions.chat")
-            local bufnr = opts.data.bufnr
-            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat]]
+            local bufnr = opts.data and opts.data.bufnr
+            if not bufnr then
+                return
+            end
+            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat?]]
             if not chat then
                 return
             end
+            chat.opts = chat.opts or {}
 
-            -- Handle title generation/refresh
+            -- Handle title generation/refresh (skip if a title request is already in flight for this buffer)
             local should_generate, is_refresh = self.title_generator:should_generate(chat)
-            if should_generate then
-                self.title_generator:generate(chat, function(generated_title, error)
-                    if error then
-                        self.ui:update_chat_title(chat) -- revert to base title
-                        vim.notify("Failed to generate title: " .. error, vim.log.levels.WARN)
+            if should_generate and not self._title_requests[bufnr] then
+                local token = vim.uv.hrtime()
+                local save_id_at_start = chat.opts.save_id
+                self._title_requests[bufnr] = { token = token }
+
+                local handle = self.title_generator:generate(chat, function(generated_title, err)
+                    -- Ignore stale callbacks if chat was cleared, closed, or superseded
+                    local active = self._title_requests[bufnr]
+                    if not active or active.token ~= token then
                         return
                     end
-                    if type(self.opts.title_generation_opts.format_title) == "function" then
-                        generated_title = self.opts.title_generation_opts.format_title(generated_title)
+                    if not vim.api.nvim_buf_is_valid(bufnr) or chat.opts.save_id ~= save_id_at_start then
+                        self._title_requests[bufnr] = nil
+                        return
                     end
-                    if generated_title and generated_title ~= "" then
-                        -- Always update buffer title for feedback
+
+                    local is_feedback = generated_title == "Deciding title..."
+                        or generated_title == "Refreshing title..."
+
+                    if is_feedback then
                         self.ui:_set_buf_title(chat.bufnr, generated_title)
+                        return
+                    end
 
-                        -- Only update chat.opts.title and save for real titles (not feedback)
-                        if generated_title ~= "Deciding title..." and generated_title ~= "Refreshing title..." then
-                            if is_refresh then
-                                chat.opts.title_refresh_count = (chat.opts.title_refresh_count or 0) + 1
-                            end
+                    -- Final response received (success, error, or nil)
+                    self._title_requests[bufnr] = nil
 
-                            chat.opts.title = generated_title
+                    if err then
+                        self.ui:check_and_update_summary_indicator(chat)
+                        vim.notify("Failed to generate title: " .. tostring(err), vim.log.levels.WARN)
+                        return
+                    end
 
-                            if self.opts.auto_save then
-                                self.storage:save_chat(chat)
+                    if generated_title and generated_title ~= "" then
+                        local formatter = self.opts.title_generation_opts
+                            and self.opts.title_generation_opts.format_title
+                        if type(formatter) == "function" then
+                            local ok_fmt, formatted = pcall(formatter, generated_title)
+                            if ok_fmt and type(formatted) == "string" and formatted ~= "" then
+                                generated_title = formatted
                             end
                         end
+
+                        if is_refresh then
+                            chat.opts.title_refresh_count = (chat.opts.title_refresh_count or 0) + 1
+                        end
+
+                        chat.opts.title = generated_title
+                        self.ui:sync_native_title(chat, generated_title)
+                        self.ui:check_and_update_summary_indicator(chat)
+
+                        if self.opts.auto_save then
+                            self.storage:save_chat(chat)
+                        end
                     else
-                        self.ui:update_chat_title(chat)
+                        self.ui:check_and_update_summary_indicator(chat)
                     end
                 end, is_refresh)
+
+                if self._title_requests[bufnr] and self._title_requests[bufnr].token == token then
+                    self._title_requests[bufnr].handle = handle
+                end
             end
 
             if self.opts.auto_save then
@@ -276,11 +380,19 @@ function History:_setup_autocommands()
             log:trace("Chat cleared event received")
 
             local chat_module = require("codecompanion.interactions.chat")
-            local bufnr = opts.data.bufnr
-            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat]]
+            local bufnr = opts.data and opts.data.bufnr
+            if not bufnr then
+                return
+            end
+            self:_cancel_title_request(bufnr)
+            self._summary_in_progress[bufnr] = nil
+
+            local chat = chat_module.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat?]]
             if not chat then
                 return
             end
+            chat.opts = chat.opts or {}
+
             if self.opts.delete_on_clearing_chat then
                 log:trace("Deleting cleared chat from storage: %s", chat.opts.save_id)
                 self.storage:delete_chat(chat.opts.save_id)
@@ -288,6 +400,7 @@ function History:_setup_autocommands()
 
             -- Reset chat state
             chat.opts.title = nil
+            chat.opts.title_refresh_count = 0
             chat.opts.save_id = tostring(os.time())
             log:trace("Generated new save_id after clear: %s", chat.opts.save_id)
 
@@ -300,19 +413,34 @@ end
 ---@param chat? CodeCompanion.History.Chat
 function History:generate_summary(chat)
     if not chat then
+        chat = require("codecompanion").last_chat() --[[@as CodeCompanion.History.Chat?]]
+    end
+    if not chat then
         vim.notify("No chat provided for summary generation", vim.log.levels.WARN)
+        return
+    end
+    if chat.bufnr and self._summary_in_progress[chat.bufnr] then
+        vim.notify("Summary generation is already in progress for this chat", vim.log.levels.INFO)
         return
     end
     if not self.summary_generator then
         self.summary_generator = require("codecompanion._extensions.history.summary_generator").new(self.opts)
     end
 
+    if chat.bufnr then
+        self._summary_in_progress[chat.bufnr] = true
+    end
+
     vim.notify("Generating summary...", vim.log.levels.INFO)
     self.ui:update_chat_title(chat, "(🔄 Generating summary...)")
 
     self.summary_generator:generate(chat, function(summary, error)
+        if chat.bufnr then
+            self._summary_in_progress[chat.bufnr] = nil
+        end
+
         if error then
-            self.ui:update_chat_title(chat) -- revert to base title
+            self.ui:check_and_update_summary_indicator(chat)
             vim.notify("Failed to generate summary: " .. error, vim.log.levels.ERROR)
             return
         end
@@ -327,7 +455,7 @@ function History:generate_summary(chat)
                 })
                 self.ui:update_chat_title(chat, "(📝)")
             else
-                self.ui:update_chat_title(chat) -- revert to base title
+                self.ui:check_and_update_summary_indicator(chat)
                 vim.notify("Failed to save summary", vim.log.levels.ERROR)
             end
         end
@@ -336,58 +464,90 @@ end
 
 function History:_setup_keymaps()
     local function form_modes(v)
-        if type(v) == "string" then
-            return {
-                n = v,
-            }
+        if v == false or v == nil then
+            return nil
         end
-        return v
+        if type(v) == "string" then
+            if v == "" then
+                return nil
+            end
+            return { n = v }
+        end
+        if type(v) == "table" then
+            return v
+        end
+        return nil
+    end
+
+    -- Resolve summary keymaps without clobbering explicit `false`
+    local summary_opts = self.opts.summary or {}
+    local create_summary_key = summary_opts.create_summary_keymap
+    if create_summary_key == nil then
+        create_summary_key = "gcs"
+    end
+    local browse_summaries_key = summary_opts.browse_summaries_keymap
+    if browse_summaries_key == nil then
+        browse_summaries_key = "gbs"
+    end
+
+    -- Register string-addressable callbacks on CodeCompanion's chat keymaps module so they
+    -- execute cleanly from BOTH buffer keymaps AND v20's Chat Command Palette (:CodeCompanionActions).
+    local ok_km, chat_keymaps_mod = pcall(require, "codecompanion.interactions.chat.keymaps")
+    local function make_callback(name, fn)
+        if ok_km and type(chat_keymaps_mod) == "table" then
+            chat_keymaps_mod[name] = { callback = fn }
+            return "keymaps." .. name
+        end
+        return fn
     end
 
     local keymaps = {
         ["Saved Chats"] = {
             modes = form_modes(self.opts.keymap),
             description = self.opts.keymap_description,
-            callback = function(_)
+            callback = make_callback("history_browse", function(_)
                 self.ui:open_saved_chats(self.opts.chat_filter)
-            end,
+            end),
         },
         ["Save Current Chat"] = {
             modes = form_modes(self.opts.save_chat_keymap),
             description = self.opts.save_chat_keymap_description,
-            callback = function(chat)
+            callback = make_callback("history_save", function(chat)
                 if not chat then
                     return
                 end
                 self.storage:save_chat(chat)
                 log:debug("Saved current chat")
-            end,
+            end),
         },
         ["Generate Summary"] = {
-            modes = form_modes(self.opts.summary and self.opts.summary.create_summary_keymap or "gcs"),
+            modes = form_modes(create_summary_key),
             ---@diagnostic disable-next-line: undefined-field
             description = self.opts.generate_summary_keymap_description or "Generate Summary for Current Chat",
-            callback = function(chat)
+            callback = make_callback("history_generate_summary", function(chat)
                 if not chat then
                     return
                 end
                 self:generate_summary(chat)
-            end,
+            end),
         },
         ["Browse Summaries"] = {
-            modes = form_modes(self.opts.summary and self.opts.summary.browse_summaries_keymap or "gbs"),
+            modes = form_modes(browse_summaries_key),
             ---@diagnostic disable-next-line: undefined-field
             description = self.opts.browse_summaries_keymap_description or "Browse Summaries",
-            callback = function(_)
+            callback = make_callback("history_browse_summaries", function(_)
                 self.ui:open_summaries()
-            end,
+            end),
         },
     }
 
     local cc_config = require("codecompanion.config")
-    -- Add all keymaps to codecompanion
     for name, keymap in pairs(keymaps) do
-        cc_config.interactions.chat.keymaps[name] = keymap
+        if keymap.modes then
+            cc_config.interactions.chat.keymaps[name] = keymap
+        else
+            cc_config.interactions.chat.keymaps[name] = nil
+        end
     end
 end
 
@@ -401,29 +561,34 @@ return {
             log.setup_logging(opts.enable_logging)
             history_instance = History.new(opts)
             log:debug("History extension setup successfully")
-        end
 
-        local vectorcode = require("codecompanion._extensions.history.vectorcode")
-        if vectorcode.has_vectorcode() then
-            vectorcode.opts = vim.tbl_deep_extend("force", vectorcode.opts, opts.memory)
-            if vectorcode.opts.auto_create_memories_on_summary_generation then
-                vim.api.nvim_create_autocmd("User", {
-                    pattern = "CodeCompanionHistorySummarySaved",
-                    callback = function(args)
-                        if args.data.path then
-                            vectorcode.vectorise(args.data.path)
-                        end
+            local vectorcode = require("codecompanion._extensions.history.vectorcode")
+            -- Merge opts.memory BEFORE checking has_vectorcode() so custom vectorcode_exe works
+            vectorcode.opts = vim.tbl_deep_extend("force", vectorcode.opts, opts.memory or {})
+            if vectorcode.has_vectorcode() then
+                if vectorcode.opts.auto_create_memories_on_summary_generation then
+                    vim.api.nvim_create_autocmd("User", {
+                        pattern = "CodeCompanionHistorySummarySaved",
+                        group = history_instance._augroup,
+                        callback = function(args)
+                            if args.data and args.data.path then
+                                vectorcode.vectorise(args.data.path)
+                            end
+                        end,
+                    })
+                end
+                if vectorcode.opts.index_on_startup then
+                    vectorcode.vectorise()
+                end
+                local cc_config = require("codecompanion.config").config
+                local tool_name = vectorcode.opts.tool_name or "chat_history"
+                cc_config.interactions.chat.tools[tool_name] = {
+                    description = "Search summaries of previous conversations saved in codecompanion-history.",
+                    callback = function()
+                        return vectorcode.make_memory_tool(vectorcode.opts.tool_opts, tool_name)
                     end,
-                })
+                }
             end
-            if vectorcode.opts.index_on_startup then
-                vectorcode.vectorise()
-            end
-            local cc_config = require("codecompanion.config").config
-            cc_config.interactions.chat.tools["memory"] = {
-                description = "Search from previous conversations saved in codecompanion-history.",
-                callback = vectorcode.make_memory_tool(opts.memory.tool_opts),
-            }
         end
     end,
     exports = {

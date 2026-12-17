@@ -1,10 +1,4 @@
 return {
-    constants = {
-        LLM_ROLE = "llm",
-        USER_ROLE = "user",
-        SYSTEM_ROLE = "system",
-    },
-
     adapters = {
         http = {
             test_adapter = {
@@ -65,6 +59,7 @@ return {
                 command = { "node", "test-agent.js" },
                 roles = { user = "user", assistant = "assistant" },
             },
+            opts = {},
         },
     },
     interactions = {
@@ -129,6 +124,7 @@ return {
             },
             opts = {
                 blank_prompt = "",
+                completion_provider = "test_adapter",
             },
         },
 

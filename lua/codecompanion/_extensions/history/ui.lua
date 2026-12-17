@@ -29,14 +29,37 @@ function UI.new(opts, storage, title_generator)
     return self --[[@as CodeCompanion.History.UI]]
 end
 
+---Sync a real title with CodeCompanion v20's native chat:set_title() (H1 / winbar / metadata / registry)
+---@param chat CodeCompanion.History.Chat
+---@param title string
+function UI:sync_native_title(chat, title)
+    if not chat or not title or title == "" then
+        return
+    end
+    if type(chat.set_title) == "function" and chat.bufnr and vim.api.nvim_buf_is_valid(chat.bufnr) then
+        chat.opts = chat.opts or {}
+        chat.opts._syncing_title = true
+        pcall(chat.set_title, chat, title)
+        chat.opts._syncing_title = nil
+    end
+end
+
 ---Update chat title with optional suffix
 ---@param chat CodeCompanion.History.Chat
 ---@param suffix? string Optional suffix to append to title
 ---@param force? boolean
 function UI:update_chat_title(chat, suffix, force)
-    log:trace("Updating chat title for: %s", chat.opts.save_id or "N/A")
+    if not chat or not chat.bufnr or not vim.api.nvim_buf_is_valid(chat.bufnr) then
+        return
+    end
+    log:trace("Updating chat title for: %s", (chat.opts and chat.opts.save_id) or "N/A")
 
-    local base_title = chat.opts.title or (self.default_buf_title .. tostring(chat.id))
+    local real_title = (chat.opts and chat.opts.title) or (chat.title and chat.title ~= "" and chat.title or nil)
+    if real_title and not force then
+        self:sync_native_title(chat, real_title)
+    end
+
+    local base_title = real_title or (self.default_buf_title .. tostring(chat.id))
 
     if suffix then
         local full_title = force and suffix or (base_title .. " " .. suffix)
@@ -66,10 +89,16 @@ end
 ---@param title string|string[]
 ---@param attempt? number
 function UI:_set_buf_title(bufnr, title, attempt)
+    if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+        return
+    end
     attempt = attempt or 0
     log:trace("Setting buffer title (attempt %d) for buffer %d", attempt, bufnr)
 
     vim.schedule(function()
+        if not vim.api.nvim_buf_is_valid(bufnr) then
+            return
+        end
         ---Takes a array of strings and justifies them to fit the available width
         ---@param str_array string[]
         ---@return string
@@ -342,14 +371,16 @@ function UI:open_saved_chats(filter_fn)
 
                 local success = self.storage:rename_chat(chat_data.save_id, new_title)
                 if success then
-                    -- Update any open chat buffers with this save_id
+                    -- Update any open chat buffers with this save_id (using interactions.chat.buf_get_chat)
                     local found_bufnr = nil
-                    for _, bufnr in ipairs(_G.codecompanion_buffers or {}) do
-                        local chat = codecompanion.buf_get_chat(bufnr) --[[@as CodeCompanion.History.Chat?]]
-                        if chat and chat.opts.save_id == chat_data.save_id then
-                            found_bufnr = bufnr
+                    local chat_module = require("codecompanion.interactions.chat")
+                    for _, entry in ipairs(chat_module.buf_get_chat() or {}) do
+                        local chat = entry.chat --[[@as CodeCompanion.History.Chat?]]
+                        if chat and chat.opts and chat.opts.save_id == chat_data.save_id then
+                            found_bufnr = chat.bufnr
                             chat.opts.title = new_title
-                            self:_set_buf_title(bufnr, new_title)
+                            self:sync_native_title(chat, new_title)
+                            self:check_and_update_summary_indicator(chat)
                             break
                         end
                     end
@@ -373,8 +404,11 @@ function UI:open_saved_chats(filter_fn)
                 prompt = "Duplicate as: ",
                 default = chat_data.title or "",
             }, function(new_title)
-                -- If cancelled or empty, append (1) to original title
-                if not new_title or vim.trim(new_title) == "" then
+                -- Pressing <Esc> cancels vim.ui.input with nil
+                if new_title == nil then
+                    return
+                end
+                if vim.trim(new_title) == "" then
                     local original_title = chat_data.title or "Untitled"
                     new_title = original_title .. " (1)"
                 end
@@ -415,17 +449,29 @@ Summary:
             chat_title,
             summary_content
         )
-        current_chat:add_message({
-            role = config.constants.USER_ROLE,
-            content = content,
-        }, {
-            context_id = ref_id,
-            visible = false,
-        })
-        current_chat.context:add({
-            id = ref_id,
-            source = "summary",
-        })
+        if type(current_chat.add_context) == "function" then
+            current_chat:add_context({
+                role = config.constants.USER_ROLE,
+                content = content,
+            }, {
+                id = ref_id,
+                source = "summary",
+                tag = "summary",
+                visible = false,
+            })
+        else
+            current_chat:add_message({
+                role = config.constants.USER_ROLE,
+                content = content,
+            }, {
+                context_id = ref_id,
+                visible = false,
+            })
+            current_chat.context:add({
+                id = ref_id,
+                source = "summary",
+            })
+        end
         vim.notify("Summary added to chat")
     else
         vim.notify("No active chat to attach summary to", vim.log.levels.ERROR)
@@ -550,119 +596,254 @@ function UI:open_summaries()
     })
 end
 
+---Remove dangling tool_calls that have no matching tool result (prevents HTTP 400 on resume, Issue #43)
+---@param messages table[]
+---@return table[]
+local function sanitize_dangling_tool_calls(messages)
+    local result_ids = {}
+    for _, msg in ipairs(messages) do
+        if msg.role == "tool" then
+            local call_id = (msg.tools and msg.tools.call_id) or msg.tool_call_id
+            if call_id then
+                result_ids[call_id] = true
+            end
+        end
+    end
+
+    local cleaned = {}
+    for _, msg in ipairs(messages) do
+        local copy = vim.deepcopy(msg)
+        local calls = (copy.tools and copy.tools.calls) or copy.tool_calls
+        local keep = true
+        if type(calls) == "table" and #calls > 0 then
+            local matched = {}
+            for _, call in ipairs(calls) do
+                local id = call.call_id or call.id
+                if id and result_ids[id] then
+                    table.insert(matched, call)
+                end
+            end
+            if #matched == 0 then
+                if copy.tools then
+                    copy.tools.calls = nil
+                    if vim.tbl_isempty(copy.tools) then
+                        copy.tools = nil
+                    end
+                end
+                copy.tool_calls = nil
+                -- Drop completely empty assistant shell messages left behind by stripped orphaned calls
+                if vim.trim(utils.extract_text_content(copy.content)) == "" and not copy.reasoning then
+                    keep = false
+                end
+            else
+                if copy.tools and copy.tools.calls then
+                    copy.tools.calls = matched
+                elseif copy.tool_calls then
+                    copy.tool_calls = matched
+                end
+            end
+        end
+        if keep then
+            table.insert(cleaned, copy)
+        end
+    end
+    return cleaned
+end
+
+---Restore saved tools cleanly against CodeCompanion v20's live tool_registry
+---@param chat CodeCompanion.History.Chat
+---@param chat_data CodeCompanion.History.ChatData
+local function restore_chat_tools(chat, chat_data)
+    if not chat.tool_registry then
+        return
+    end
+
+    local tools_spec = chat_data.tools
+    if not tools_spec and type(chat_data.in_use) == "table" and not vim.tbl_isempty(chat_data.in_use) then
+        local items = vim.tbl_keys(chat_data.in_use)
+        table.sort(items)
+        tools_spec = { groups = {}, items = items }
+    end
+
+    if tools_spec then
+        local ok_ser, serializer = pcall(require, "codecompanion.interactions.chat.sessions.serializer")
+        if ok_ser and serializer and type(serializer.restore_tools) == "function" then
+            serializer.restore_tools(chat, tools_spec)
+            return
+        end
+    end
+
+    -- Legacy fallback if sessions.serializer isn't present
+    if chat_data.schemas and not vim.tbl_isempty(chat_data.schemas) then
+        chat.tool_registry.schemas = vim.tbl_extend("keep", chat.tool_registry.schemas or {}, chat_data.schemas)
+    end
+    if chat_data.in_use and not vim.tbl_isempty(chat_data.in_use) then
+        chat.tool_registry.in_use = vim.tbl_extend("keep", chat.tool_registry.in_use or {}, chat_data.in_use)
+    end
+end
+
 ---Creates a new chat from the given chat data restoring what it can along with the adapter, settings. If adapter is not found, ask user to select another adapter. If adapter is found but model is not available, uses the adapter's default model.
 ---@param chat_data? CodeCompanion.History.ChatData
 ---@return CodeCompanion.History.Chat?
 function UI:create_chat(chat_data)
     log:trace("Creating new chat from saved data")
     chat_data = chat_data or {}
-    local messages = chat_data.messages or {}
+    local raw_messages = sanitize_dangling_tool_calls(chat_data.messages or {})
     local save_id = chat_data.save_id
     local title = chat_data.title
+    local has_ui_lines = type(chat_data.ui_lines) == "table" and #chat_data.ui_lines > 0
+    local is_split_input = config.display
+        and config.display.chat
+        and config.display.chat.input
+        and config.display.chat.input.layout == "split"
 
-    messages = messages or {}
-    local last_msg = messages[#messages]
-
-    --HACK: Ensure last message is from user to show header
+    -- Only append a trailing empty user prompt for legacy buffer-mode chats without saved ui_lines
+    local render_messages = vim.deepcopy(raw_messages)
+    local last_msg = render_messages[#render_messages]
     if
-        last_msg and (last_msg.role ~= "user" or (last_msg.role == "user" and (last_msg.opts or {}).visible == false))
+        not has_ui_lines
+        and not is_split_input
+        and last_msg
+        and (last_msg.role ~= "user" or (last_msg.role == "user" and (last_msg.opts or {}).visible == false))
     then
         log:trace("Adding empty user message to ensure header visibility")
-        table.insert(messages, {
+        table.insert(render_messages, {
             role = "user",
             content = "",
             opts = { visible = true },
         })
     end
+
     local context_utils = require("codecompanion.utils.context")
     local last_active_buffer = require("codecompanion._extensions.history.utils").get_editor_info().last_active
     local context = context_utils.get(last_active_buffer and last_active_buffer.bufnr or nil)
-    ---@param adapter string
+
+    ---@param adapter string|table
     ---@param settings table?
     local function _create_chat(adapter, settings)
+        -- Chat.new's renderer pops the last message from `messages` expecting a submit re-parse, so pass a deepcopy
         local chat = require("codecompanion.interactions.chat").new({
             save_id = save_id,
-            messages = messages,
+            cwd = chat_data.cwd,
+            messages = vim.deepcopy(render_messages),
             buffer_context = context,
             settings = settings,
             adapter = adapter --[[@as CodeCompanion.Adapter]],
             title = title,
-            --INFO: No need to ignore system prompt here, thanks to oli we don't add system messages with same tag (`from_config`) twice.
-            -- This also fixes `gx` removing the system prompt from the chat if we pass `ignore_system_prompt = true`
-            -- ignore_system_prompt = true,
+            acp_session_id = chat_data.acp_session_id,
+            stop_context_insertion = true,
         }) --[[@as CodeCompanion.History.Chat]]
-        -- Handle both old (refs) and new (context_items) storage formats
+        if not chat then
+            return nil
+        end
+
+        -- Restore lossless messages table (preserving trailing message popped by UI:render)
+        chat.messages = vim.deepcopy(raw_messages)
+        chat.cycle = chat_data.cycle or 1
+        if chat_data.tokens ~= nil then
+            chat.tokens = chat_data.tokens
+        end
+
+        -- Handle both old (refs) and new (context_items) storage formats without duplicating entries (#48)
         local stored_context_items = chat_data.context_items or chat_data.refs or {}
         local chat_context_items = chat.context_items or {}
         for _, item in ipairs(stored_context_items) do
-            -- Avoid adding duplicates related to #48
             local is_duplicate = vim.tbl_contains(chat_context_items, function(chat_item)
                 return chat_item.id == item.id
             end, { predicate = true })
             if not is_duplicate then
-                chat.context:add(item)
-            end
-        end
-        chat.tool_registry.schemas = chat_data.schemas or {}
-        chat.tool_registry.in_use = chat_data.in_use or {}
-        chat.cycle = chat_data.cycle or 1
-        chat.opts.title_refresh_count = chat_data.title_refresh_count or 0
-        log:trace("Successfully created chat with save_id: %s", save_id or "N/A")
-        return chat
-    end
-    local adapter = chat_data.adapter
-    local settings = chat_data.settings or {}
-    if adapter then
-        local found, resolved_adapter = pcall(require("codecompanion.adapters").resolve, adapter)
-        -- If the adapter is not found, we need to change it. If found, we need to check if the model is available
-        if not found then
-            vim.notify(
-                string.format("Adapter '%s' not available, please select another adapter", adapter),
-                vim.log.levels.WARN
-            )
-            return self:_change_adapter(_create_chat)
-        else
-            if resolved_adapter.type ~= "acp" then
-                local saved_model = settings.model
-                if saved_model then
-                    local available_models = resolved_adapter.schema.model.choices
-                    --INFO:Skipping if models is a function
-                    -- if type(available_models) == "function" then
-                    --     vim.notify("Please wait while we fetch the avaiable models in " .. adapter)
-                    --     available_models = available_models(resolved_adapter)
-                    -- end
-                    if type(available_models) == "table" then
-                        available_models = vim.iter(available_models)
-                            :map(function(model, value)
-                                if type(model) == "string" then
-                                    return model
-                                else
-                                    return value -- This is for the table entry case
-                                end
-                            end)
-                            :totable()
-                        local has_model = vim.tbl_contains(available_models, saved_model)
-                        if not has_model then
-                            vim.notify(
-                                string.format(
-                                    "Model '%s' is not available in '%s' adapter, using default model.",
-                                    saved_model,
-                                    adapter
-                                )
-                            )
-                            return _create_chat(adapter, nil)
-                            --INFO: this results in rare errors where the model opts differ from one model to another model.
-                            -- return self:_change_model(available_models, function(model)
-                            --     settings.model = model
-                            --     create_chat(adapter, nil)
-                            -- end)
-                        end
-                    end
+                if has_ui_lines then
+                    -- Avoid re-inserting duplicate `> Context:` lines into the buffer when ui_lines will be restored
+                    table.insert(chat.context_items, vim.deepcopy(item))
+                else
+                    chat.context:add(item)
                 end
             end
         end
+
+        restore_chat_tools(chat, chat_data)
+
+        chat.opts = chat.opts or {}
+        chat.opts.save_id = save_id
+        chat.opts.cwd = chat_data.cwd
+        chat.opts.title = title
+        chat.opts.title_refresh_count = chat_data.title_refresh_count or 0
+
+        if title and title ~= "" then
+            self:sync_native_title(chat, title)
+        end
+
+        -- Restore exact UI buffer lines (supports both buffer and v20 split-input layouts)
+        if has_ui_lines and chat.prompt and type(chat.prompt.restore_lines) == "function" then
+            local lines = vim.deepcopy(chat_data.ui_lines)
+            local ok_title, title_ui = pcall(require, "codecompanion.interactions.chat.ui.title")
+            local title_row
+            if ok_title and title_ui and type(title_ui.add_title_line) == "function" and chat.ui then
+                title_row = title_ui.add_title_line(chat.ui, { lines = lines })
+            end
+            chat.prompt:restore_lines({ lines = lines })
+            if title_row and ok_title and title_ui and type(title_ui.mark) == "function" then
+                title_ui.mark(chat.ui, { row = title_row })
+            end
+            if chat.ui and chat.ui.cursor and type(chat.ui.follow) == "function" then
+                chat.ui.cursor.moved_by_user = false
+                chat.ui:follow()
+            end
+        end
+
+        log:trace("Successfully created chat with save_id: %s", save_id or "N/A")
+        return chat
     end
-    return _create_chat(adapter, settings)
+
+    local adapter_name = chat_data.adapter
+    local settings = chat_data.settings and vim.deepcopy(chat_data.settings) or {}
+    local saved_model = chat_data.model or settings.model
+    local adapters_mod = require("codecompanion.adapters")
+
+    if adapter_name then
+        local resolve_opts = saved_model and { model = saved_model } or nil
+        local found, resolved_adapter = pcall(adapters_mod.resolve, adapter_name, resolve_opts)
+        if not found or not resolved_adapter then
+            vim.notify(
+                string.format("Adapter '%s' not available, please select another adapter", adapter_name),
+                vim.log.levels.WARN
+            )
+            return self:_change_adapter(_create_chat)
+        end
+
+        if resolved_adapter.type ~= "acp" and saved_model then
+            local available_models = resolved_adapter.schema
+                and resolved_adapter.schema.model
+                and resolved_adapter.schema.model.choices
+            if type(available_models) == "table" then
+                local model_names = vim.iter(available_models)
+                    :map(function(model, value)
+                        if type(model) == "string" then
+                            return model
+                        else
+                            return value
+                        end
+                    end)
+                    :totable()
+                if not vim.tbl_contains(model_names, saved_model) then
+                    vim.notify(
+                        string.format(
+                            "Model '%s' is not available in '%s' adapter, using default model.",
+                            saved_model,
+                            adapter_name
+                        ),
+                        vim.log.levels.WARN
+                    )
+                    settings.model = nil
+                    local ok_default, default_adapter = pcall(adapters_mod.resolve, adapter_name)
+                    return _create_chat(ok_default and default_adapter or adapter_name, settings)
+                end
+            end
+        end
+
+        return _create_chat(resolved_adapter, settings)
+    end
+    return _create_chat(adapter_name, settings)
 end
 
 ---[[Most of the code is copied from codecompanion/interactions/chat/ui.lua]]
@@ -687,27 +868,36 @@ function UI:_get_preview_lines(chat_data)
         if vim.tbl_isempty(context_items) then
             return
         end
+        local header_idx = #lines + 1
         table.insert(lines, "> Context:")
-        local icons_path = config.display.chat.icons
+        local icons_path = (config.display and config.display.chat and config.display.chat.icons) or {}
         local icons = {
-            pinned = icons_path.pinned_buffer or icons_path.buffer_pin,
-            watched = icons_path.watched_buffer or icons_path.buffer_watch,
+            sync_all = icons_path.sync_all
+                or icons_path.buffer_sync_all
+                or icons_path.pinned_buffer
+                or icons_path.buffer_pin
+                or "",
+            sync_diff = icons_path.sync_diff
+                or icons_path.buffer_sync_diff
+                or icons_path.watched_buffer
+                or icons_path.buffer_watch
+                or "",
         }
+        local added = 0
         for _, item in pairs(context_items) do
-            if not item or (item.opts and item.opts.visible == false) then
-                goto continue
+            if item and not (item.opts and item.opts.visible == false) then
+                if item.opts and (item.opts.sync_all or item.opts.pinned) then
+                    table.insert(lines, string.format("> - %s%s", icons.sync_all, item.id))
+                elseif item.opts and (item.opts.sync_diff or item.opts.watched) then
+                    table.insert(lines, string.format("> - %s%s", icons.sync_diff, item.id))
+                else
+                    table.insert(lines, string.format("> - %s", item.id))
+                end
+                added = added + 1
             end
-            if item.opts and item.opts.pinned then
-                table.insert(lines, string.format("> - %s%s", icons.pinned, item.id))
-            elseif item.opts and item.opts.watched then
-                table.insert(lines, string.format("> - %s%s", icons.watched, item.id))
-            else
-                table.insert(lines, string.format("> - %s", item.id))
-            end
-            ::continue::
         end
-        if #lines == 1 then
-            -- no context items added
+        if added == 0 then
+            table.remove(lines, header_idx)
             return
         end
         table.insert(lines, "")
@@ -730,43 +920,49 @@ function UI:_get_preview_lines(chat_data)
                     set_header(lines, "  Assistant")
                 end
 
-                if msg.opts and msg.opts.tag == "tool_output" then
+                local msg_tag = (msg._meta and msg._meta.tag) or (msg.opts and msg.opts.tag)
+                if msg_tag == "tool_output" or msg.role == "tool" then
                     table.insert(lines, "### Tool Output")
                     table.insert(lines, "")
                 end
 
                 local trimempty = not (msg.role == "user" and msg.content == "")
-                local display_content = msg.content or ""
-                --INFO: For anthropic adapter, the tool output is in content.content
-                if type(display_content) == "table" then
-                    if type(msg.content.content) == "string" then
-                        display_content = msg.content.content
-                    else
-                        display_content = "[Message Cannot Be Displayed]"
-                    end
+                local display_content = utils.extract_text_content(msg.content)
+                if display_content == "" and type(msg.content) == "table" then
+                    display_content = "[Message Cannot Be Displayed]"
                 end
-                for _, text in ipairs(vim.split(display_content or "", "\n", { plain = true, trimempty = trimempty })) do
+                for _, text in ipairs(vim.split(display_content, "\n", { plain = true, trimempty = trimempty })) do
                     table.insert(lines, text)
+                end
+
+                -- Show tool calls summary in preview (supports both v20 msg.tools.calls and legacy msg.tool_calls)
+                local tool_calls = (msg.tools and msg.tools.calls) or msg.tool_calls
+                if type(tool_calls) == "table" and #tool_calls > 0 then
+                    local names = {}
+                    for _, tc in ipairs(tool_calls) do
+                        if tc["function"] and tc["function"].name then
+                            table.insert(names, tc["function"].name)
+                        end
+                    end
+                    if #names > 0 then
+                        table.insert(lines, string.format("_Called tools: %s_", table.concat(names, ", ")))
+                    end
                 end
 
                 last_set_role = msg.role
                 last_role = msg.role
-
-                -- The Chat:Submit method will parse the last message and it to the messages table
-                if i == #msgs then
-                    table.remove(msgs, i)
-                end
             end
         end
     end
 
-    if chat_data.settings then
+    if chat_data.settings or chat_data.adapter then
         lines = { "---" }
         table.insert(lines, string.format("adapter: %s", vim.inspect(chat_data.adapter)))
-        table.insert(lines, string.format("model: %s", vim.inspect(chat_data.settings.model)))
+        local preview_model = chat_data.model or (chat_data.settings and chat_data.settings.model)
+        table.insert(lines, string.format("model: %s", vim.inspect(preview_model)))
         -- Sort keys alphabetically
         local sorted_keys = {}
-        for key in pairs(chat_data.settings) do
+        for key in pairs(chat_data.settings or {}) do
             table.insert(sorted_keys, key)
         end
         table.sort(sorted_keys)
@@ -814,25 +1010,38 @@ end
 
 ---@param on_select fun(adapter: string, settings: table?):nil
 function UI:_change_adapter(on_select)
-    local adapters = vim.deepcopy(config.adapters)
+    local adapters_list = {}
+    local seen = {}
 
-    local adapters_list = vim.iter(adapters)
-        :filter(function(adapter)
-            return adapter ~= "opts" and adapter ~= "non_llms"
-        end)
-        :map(function(adapter, _)
-            return adapter
-        end)
-        :totable()
+    -- CodeCompanion v17.17+/v20 nests adapters under config.adapters.http and config.adapters.acp
+    local groups = {}
+    if type(config.adapters.http) == "table" then
+        table.insert(groups, config.adapters.http)
+    end
+    if type(config.adapters.acp) == "table" then
+        table.insert(groups, config.adapters.acp)
+    end
+    if #groups == 0 and type(config.adapters) == "table" then
+        table.insert(groups, config.adapters)
+    end
+
+    for _, group in ipairs(groups) do
+        for name, _ in pairs(group) do
+            if name ~= "opts" and name ~= "non_llms" and not seen[name] then
+                seen[name] = true
+                table.insert(adapters_list, name)
+            end
+        end
+    end
     table.sort(adapters_list)
-    -- table.insert(adapters_list, 1, current_adapter)
+
     vim.ui.select(adapters_list, select_opts("Select Adapter"), function(selected)
         if not selected then
             return
         end
         local found, adapter = pcall(require("codecompanion.adapters").resolve, selected)
         if found and adapter then
-            --set chat settings to nil, so that old adapter's settings are not used
+            -- Clear old adapter's settings so incompatible parameters are not reused
             on_select(selected, nil)
         end
     end)

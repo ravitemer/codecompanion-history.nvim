@@ -1,6 +1,6 @@
-local client = require("codecompanion.http")
+local config = require("codecompanion.config")
 local log = require("codecompanion._extensions.history.log")
-local schema = require("codecompanion.schema")
+local utils = require("codecompanion._extensions.history.utils")
 
 local CONSTANTS = {
     STATUS_ERROR = "error",
@@ -42,7 +42,7 @@ function SummaryGenerator:generate(chat, callback)
         )
     end
 
-    log:trace("Starting summary generation for chat: %s", chat.opts.save_id or "N/A")
+    log:trace("Starting summary generation for chat: %s", (chat.opts and chat.opts.save_id) or "N/A")
 
     -- Extract and prepare conversation content inline
     local formatted_messages = {}
@@ -82,65 +82,92 @@ function SummaryGenerator:generate(chat, callback)
     end)
 end
 
+---Resolve message tag across both CodeCompanion v20 (`_meta.tag`) and legacy (`opts.tag`)
+---@param msg table
+---@return string|nil
+local function get_message_tag(msg)
+    return (msg._meta and msg._meta.tag) or (msg.opts and msg.opts.tag) or nil
+end
+
+---Resolve context ID across both CodeCompanion v20 (`context.id`) and legacy (`opts.context_id`/`opts.reference`)
+---@param msg table
+---@return string|nil
+local function get_context_id(msg)
+    return (msg.context and msg.context.id) or (msg.opts and (msg.opts.context_id or msg.opts.reference)) or nil
+end
+
 ---Format a single message for inclusion in summary context
 ---@param msg table The message object
 ---@return string|nil Formatted message or nil if should be excluded
 function SummaryGenerator:_format_message_for_summary(msg)
-    -- Skip system messages from config
-    if msg.role == "system" and msg.opts and msg.opts.tag == "from_config" then
+    if type(msg) ~= "table" then
         return nil
     end
 
-    -- Skip tool system prompts
-    if msg.role == "system" and msg.opts and msg.opts.tag == "tool" then
+    local tag = get_message_tag(msg)
+    local system_role = config.constants.SYSTEM_ROLE
+    local user_role = config.constants.USER_ROLE
+    local llm_role = config.constants.LLM_ROLE
+
+    -- Skip system messages from config and tool system prompts
+    if msg.role == system_role or msg.role == "system" then
+        if tag == "from_config" or tag == "tool" or tag == "tool_system_prompt" then
+            return nil
+        end
         return nil
+    end
+
+    -- Skip raw base64 images / PDF documents so they never bloat summarization prompts
+    if tag == "image" then
+        return self.generation_opts.include_references and "Context: [Image content omitted]" or nil
+    end
+    if tag == "document" or (msg._meta and msg._meta.filetype == "pdf") then
+        return self.generation_opts.include_references and "Context: [Document content omitted]" or nil
     end
 
     -- Handle user messages
-    if msg.role == "user" then
-        -- Include regular user messages
+    if msg.role == user_role or msg.role == "user" then
+        -- Include regular visible user messages
         if msg.opts and msg.opts.visible == true then
-            return "User: " .. (msg.content or "")
+            return "User: " .. utils.extract_text_content(msg.content)
         end
 
-        -- Include context items if enabled
-        if self.generation_opts.include_references and msg.opts and (msg.opts.context_id or msg.opts.reference) then
-            local context_id = msg.opts.context_id or msg.opts.reference
-            return "Context: " .. (context_id or "") .. "\n" .. (msg.content or "")
+        -- Include context items if enabled (supports both v20 msg.context.id and legacy opts.context_id/reference)
+        local context_id = get_context_id(msg)
+        if self.generation_opts.include_references and context_id then
+            return "Context: " .. context_id .. "\n" .. utils.extract_text_content(msg.content)
         end
 
         return nil
     end
 
     -- Handle LLM responses
-    if msg.role == "llm" or msg.role == "assistant" then
+    if msg.role == llm_role or msg.role == "llm" or msg.role == "assistant" then
         if msg.opts and msg.opts.visible == true then
-            -- Handle tool calls
-            if msg.tool_calls then
+            -- Support both v20 `msg.tools.calls` and legacy `msg.tool_calls`
+            local tool_calls = (msg.tools and msg.tools.calls) or msg.tool_calls
+            local content = utils.extract_text_content(msg.content)
+            if type(tool_calls) == "table" and #tool_calls > 0 then
                 local tool_names = {}
-                for _, tool_call in ipairs(msg.tool_calls) do
+                for _, tool_call in ipairs(tool_calls) do
                     if tool_call["function"] and tool_call["function"].name then
                         table.insert(tool_names, tool_call["function"].name)
                     end
                 end
                 local tools_text = #tool_names > 0 and (" [Called tools: " .. table.concat(tool_names, ", ") .. "]")
                     or ""
-                return "Assistant: " .. (msg.content or "") .. tools_text
+                return "Assistant: " .. content .. tools_text
             else
-                return "Assistant: " .. (msg.content or "")
+                return "Assistant: " .. content
             end
         end
         return nil
     end
 
-    -- Handle tool outputs
-    if msg.role == "tool" and msg.opts and msg.opts.tag == "tool_output" then
+    -- Handle tool outputs (v20 sets msg.tools.call_id or _meta.tag == "tool_output"; legacy sets opts.tag == "tool_output")
+    if msg.role == "tool" and (tag == "tool_output" or (msg.tools and msg.tools.call_id)) then
         if self.generation_opts.include_tool_outputs then
-            -- Truncate very long tool outputs
-            local content = msg.content or ""
-            if #content > 500 then
-                content = content:sub(1, 500) .. "... [truncated]"
-            end
+            local content = utils.truncate_utf8(utils.extract_text_content(msg.content), 500, "... [truncated]")
             return "Tool Result: " .. content
         end
         return nil
@@ -159,29 +186,31 @@ function SummaryGenerator:_make_summary_request(chat, remaining_messages, previo
         return callback(previous_summary, nil)
     end
 
+    -- Prepare system prompt and compute available token budget accounting for overhead
+    local system_prompt = self:_get_system_prompt()
+    local raw_budget = math.max(1, math.floor(self.generation_opts.context_size * 0.7))
+    local overhead_tokens = self:_estimate_tokens(system_prompt)
+        + (previous_summary and self:_estimate_tokens(previous_summary) or 0)
+    local max_tokens = raw_budget > overhead_tokens and (raw_budget - overhead_tokens) or raw_budget
+
     -- Calculate how many messages we can include in this request
     local messages_for_this_request = {}
     local current_tokens = 0
-    local max_tokens = math.floor(self.generation_opts.context_size * 0.7) -- Leave room for system prompt
 
-    -- Add messages until we hit token limit
-    for i, message in ipairs(remaining_messages) do
+    for _, message in ipairs(remaining_messages) do
         local message_tokens = self:_estimate_tokens(message)
         if current_tokens + message_tokens > max_tokens and #messages_for_this_request > 0 then
-            -- We've hit the limit, stop here
             break
+        end
+        -- If a single message exceeds the entire budget, truncate it safely instead of overflowing the context window
+        if message_tokens > max_tokens and #messages_for_this_request == 0 then
+            message = utils.truncate_utf8(message, max_tokens * 4, "\n... [truncated]")
+            message_tokens = max_tokens
         end
         table.insert(messages_for_this_request, message)
         current_tokens = current_tokens + message_tokens
     end
 
-    -- If we couldn't fit even one message, there's a problem
-    if #messages_for_this_request == 0 then
-        return callback(nil, "Message too large to fit in context window")
-    end
-
-    -- Prepare the prompt
-    local system_prompt = self:_get_system_prompt()
     local user_prompt = self:_create_user_prompt(messages_for_this_request, chat, previous_summary)
 
     -- Make the request
@@ -299,16 +328,31 @@ end
 ---@param system_prompt string
 ---@param user_prompt string
 ---@param callback fun(content: string|nil, error: string|nil)
+---@return table|nil request_handle
 function SummaryGenerator:_make_adapter_request(chat, system_prompt, user_prompt, callback)
     log:trace("Making adapter request for summary generation")
 
     local opts = self.generation_opts
-    local adapter = vim.deepcopy(chat.adapter) --[[@as CodeCompanion.HTTPAdapter | CodeCompanion.ACPAdapter]]
-    local settings = vim.deepcopy(chat.settings)
+    local adapters = require("codecompanion.adapters")
+    local adapter
+    local target_settings
 
-    -- Use custom adapter/model if specified
     if opts.adapter then
-        adapter = require("codecompanion.adapters").resolve(opts.adapter)
+        local ok, resolved = pcall(adapters.resolve, opts.adapter)
+        if not ok or not resolved then
+            return callback(
+                nil,
+                string.format("Failed to resolve adapter '%s': %s", tostring(opts.adapter), tostring(resolved))
+            )
+        end
+        adapter = vim.deepcopy(resolved)
+        target_settings = opts.model and { model = opts.model } or nil
+    else
+        if not chat.adapter then
+            return callback(nil, "No adapter available on chat for summary generation")
+        end
+        adapter = vim.deepcopy(chat.adapter)
+        target_settings = opts.model and { model = opts.model } or vim.deepcopy(chat.settings)
     end
 
     if adapter.type == "acp" then
@@ -318,46 +362,85 @@ function SummaryGenerator:_make_adapter_request(chat, system_prompt, user_prompt
         )
     end
 
-    if opts.model then
-        settings = schema.get_default(adapter, { model = opts.model })
-    end
-
-    settings = vim.deepcopy(adapter:map_schema_to_params(settings))
-    settings.opts.stream = false
-
-    local payload = {
-        messages = adapter:map_roles({
-            { role = "system", content = system_prompt },
-            { role = "user", content = user_prompt },
-        }),
+    local messages = {
+        { role = config.constants.SYSTEM_ROLE, content = system_prompt },
+        { role = config.constants.USER_ROLE, content = user_prompt },
     }
 
-    client.new({ adapter = settings }):request(payload, {
+    local function handle_parsed_result(result)
+        if not result then
+            return callback(nil, "Empty response during summary generation")
+        end
+        if result.status == CONSTANTS.STATUS_SUCCESS then
+            local content = vim.trim(utils.extract_text_content(result.output and result.output.content or ""))
+            log:trace("Successfully generated summary")
+            return callback(content, nil)
+        elseif result.status == CONSTANTS.STATUS_ERROR then
+            local err_msg = tostring(result.output or "Unknown error")
+            log:error("Summary generation error: %s", err_msg)
+            return callback(nil, "Error while generating summary: " .. err_msg)
+        end
+        return callback(nil, "Unknown error during summary generation")
+    end
+
+    -- Prefer CodeCompanion v20's native Background runner
+    local ok_bg, Background = pcall(require, "codecompanion.interactions.background")
+    if ok_bg and Background and Background.new then
+        local bg = Background.new({
+            adapter = adapter,
+            settings = target_settings,
+        })
+        if not bg then
+            return callback(nil, "Failed to initialize CodeCompanion background runner for summary generation")
+        end
+        return bg:ask(messages, {
+            method = "async",
+            silent = true,
+            on_done = function(result)
+                handle_parsed_result(result)
+            end,
+            on_error = function(err)
+                local err_msg = type(err) == "table" and (err.stderr or err.message or vim.inspect(err))
+                    or tostring(err or "Unknown error")
+                log:error("Summary generation error: %s", err_msg)
+                callback(nil, "Error while generating summary: " .. err_msg)
+            end,
+        })
+    end
+
+    -- Fallback for older CodeCompanion versions
+    local client = require("codecompanion.http")
+    local schema = require("codecompanion.schema")
+    local resolved_settings = schema.get_default(adapter, target_settings)
+    local mapped = vim.deepcopy(adapter:map_schema_to_params(resolved_settings))
+    if mapped.opts then
+        mapped.opts.stream = false
+    end
+    local payload = {
+        messages = adapter:map_roles(messages),
+    }
+    client.new({ adapter = mapped }):request(payload, {
         callback = function(err, data, _adapter)
             if err and err.stderr ~= "{}" then
-                log:error("Summary generation error: %s", err.stderr)
-                return callback(nil, "Error while generating summary: " .. err.stderr)
+                local err_msg = tostring(err.stderr or err.message or "Unknown HTTP error")
+                log:error("Summary generation error: %s", err_msg)
+                return callback(nil, "Error while generating summary: " .. err_msg)
             end
-
-            if data then
-                local result = _adapter.handlers.chat_output(_adapter, data)
-                if result and result.status then
-                    if result.status == CONSTANTS.STATUS_SUCCESS then
-                        local content = vim.trim(result.output.content or "")
-                        log:trace("Successfully generated summary")
-                        return callback(content, nil)
-                    elseif result.status == CONSTANTS.STATUS_ERROR then
-                        log:error("Summary generation error: %s", result.output)
-                        return callback(nil, "Error while generating summary: " .. result.output)
-                    end
-                end
+            if not data then
+                return callback(nil, "No data received during summary generation")
             end
-
-            callback(nil, "Unknown error during summary generation")
+            local result
+            if adapters.call_handler then
+                result = adapters.call_handler(_adapter, "parse_chat", { data = data })
+            elseif _adapter.handlers and _adapter.handlers.chat_output then
+                result = _adapter.handlers.chat_output(_adapter, data)
+            end
+            handle_parsed_result(result)
         end,
     }, {
         silent = true,
     })
+    return nil
 end
 
 ---Create complete summary object with metadata
@@ -369,17 +452,17 @@ function SummaryGenerator:_create_summary_object(chat, project_root, summary_con
     return {
         summary_id = chat.opts.save_id,
         chat_id = chat.opts.save_id,
-        chat_title = chat.opts.title, -- Add chat title
+        chat_title = (chat.opts and chat.opts.title) or chat.title,
         generated_at = os.time(),
         content = summary_content,
-        -- Basic metadata
         project_root = project_root,
     } --[[@as CodeCompanion.History.SummaryData]]
 end
 
 -- Helper methods
 function SummaryGenerator:_detect_project_root(chat)
-    return vim.fs.root(0, { ".git", "package.json", "Cargo.toml", "go.mod" }) or vim.fn.getcwd()
+    local cwd = (chat and chat.opts and chat.opts.cwd) or vim.fn.getcwd()
+    return utils.find_project_root(cwd)
 end
 
 function SummaryGenerator:_estimate_tokens(text)

@@ -582,7 +582,7 @@ T["Edge Cases"]["handles chat with no user messages"] = function()
     ]])
 
     eq(true, result.completed)
-    eq("Deciding title...", result.first_title) -- Should return nil immediately for no user messages
+    eq("nil", result.first_title) -- Should return nil immediately for no user messages
     eq(false, result.prompt_called)
 end
 

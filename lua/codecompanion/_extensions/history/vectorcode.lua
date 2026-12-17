@@ -19,6 +19,7 @@ local M = {
     opts = {
         auto_create_memories_on_summary_generation = true,
         vectorcode_exe = "vectorcode",
+        tool_name = "chat_history",
         tool_opts = { default_num = 10 },
         notify = true,
     },
@@ -45,57 +46,75 @@ local function check_vectorcode_wrap(f)
 end
 
 --- Vectorise the given file into the collection managed by VectorCode.
---- If `path` is empty, it'll attempt to index all existing memories.
+--- If `path` is empty, it'll attempt to index all existing summary markdown files.
 ---@param path string?
 M.vectorise = check_vectorcode_wrap(function(path)
     local summary_dir = get_summary_dir()
     if summary_dir == nil then
         return
     end
-    path = path or vim.fs.joinpath(summary_dir, "*.md")
-    if M.opts.notify then
-        vim.notify("Indexing summary for the memory tool.", vim.log.levels.INFO, { title = "CodeCompanion-History" })
+
+    local targets
+    if path then
+        targets = { path }
+    else
+        targets = vim.fn.glob(vim.fs.joinpath(summary_dir, "*.md"), false, true)
+        if not targets or #targets == 0 then
+            log:trace("No summary markdown files to vectorise in %s", summary_dir)
+            return
+        end
     end
-    vim.system({ M.opts.vectorcode_exe, "vectorise", "--project_root", summary_dir, "--pipe", path }, {}, function(out)
-        if M.opts.notify then
-            vim.schedule(function()
+
+    if M.opts.notify then
+        vim.notify("Indexing summary for the chat history tool.", vim.log.levels.INFO, {
+            title = "CodeCompanion-History",
+        })
+    end
+
+    local cmd = { M.opts.vectorcode_exe, "vectorise", "--project_root", summary_dir, "--pipe" }
+    vim.list_extend(cmd, targets)
+
+    vim.system(cmd, {}, function(out)
+        vim.schedule(function()
+            if M.opts.notify then
                 vim.notify("Indexing finished!", vim.log.levels.INFO, { title = "CodeCompanion-History" })
-            end)
-        end
-        local ok, _ = pcall(vim.json.decode, out.stdout, { luanil = { object = true, array = true } })
-        if not ok and out.stderr then
-            log:error(out.stderr)
-        end
+            end
+            local ok = pcall(vim.json.decode, out.stdout or "", { luanil = { object = true, array = true } })
+            if not ok and out.stderr and out.stderr ~= "" then
+                log:error("VectorCode indexing error: %s", out.stderr)
+            end
+        end)
     end)
 end)
 
----@param opts CodeCompanion.History.MemoryTool.Opts
----@return CodeCompanion.Agent.Tool|{}
-M.make_memory_tool = check_vectorcode_wrap(function(opts)
+---@param opts? CodeCompanion.History.MemoryTool.Opts
+---@param tool_name? string
+---@return CodeCompanion.Tools.Tool|{}
+M.make_memory_tool = check_vectorcode_wrap(function(opts, tool_name)
     opts = vim.tbl_deep_extend("force", { default_num = 10 }, opts or {})
-    ---@type CodeCompanion.Agent.Tool|{}
+    tool_name = tool_name or M.opts.tool_name or "chat_history"
+
+    ---@type CodeCompanion.Tools.Tool|{}
     return {
-        name = "memory",
+        name = tool_name,
+        kind = "search",
         schema = {
             type = "function",
             ["function"] = {
-                name = "memory",
-                description = [[
-                This tool gives you access to previous conversations.
-                Use this tool when users mentioned a previous conversation, or when you feel like you can make use of previous chats.
-                ]],
+                name = tool_name,
+                description = [[This tool gives you access to summaries of previous conversations saved in codecompanion-history. Use this tool when the user mentions a previous conversation or when past chat context would help.]],
                 parameters = {
                     type = "object",
                     properties = {
                         keywords = {
                             type = "array",
                             items = { type = "string" },
-                            description = "A non-empty list of keywords used to search for relevant memories. Include words with similar meanings to improve the search.",
+                            description = "A non-empty list of keywords used to search for relevant past conversation summaries. Include words with similar meanings to improve the search.",
                         },
                         count = {
                             type = "integer",
                             description = string.format(
-                                "Number of memories to fetch. If the user did not specify, use %d",
+                                "Number of past conversation summaries to fetch. If the user did not specify, use %d",
                                 opts.default_num
                             ),
                         },
@@ -106,78 +125,121 @@ M.make_memory_tool = check_vectorcode_wrap(function(opts)
             },
         },
         cmds = {
-            ---@param agent CodeCompanion.Agent
+            ---@param _ CodeCompanion.Tools
             ---@param action CodeCompanion.History.MemoryTool.Args
-            ---@return nil|{ status: string, data: string }
-            function(agent, action, _, cb)
-                if get_summary_dir() == nil then
-                    return { status = "error", data = "Failed to find the path to the summaries." }
+            ---@param cmd_opts { input?: any, output_cb?: fun(msg: table) }|any
+            ---@param legacy_cb? fun(msg: table)
+            function(_, action, cmd_opts, legacy_cb)
+                local cb = (type(cmd_opts) == "table" and cmd_opts.output_cb) or legacy_cb
+                local function reply(msg)
+                    if type(cb) == "function" then
+                        return cb(msg)
+                    end
+                    return msg
                 end
+
+                local summary_dir = get_summary_dir()
+                if summary_dir == nil then
+                    return reply({ status = "error", data = "Failed to find the path to the summaries." })
+                end
+
+                action = action or {}
+                if not vim.islist(action.keywords or {}) or #(action.keywords or {}) == 0 then
+                    return reply({
+                        status = "error",
+                        data = "You must provide a non-empty list of keywords to search for past conversations.",
+                    })
+                end
+
+                local count = tonumber(action.count) or opts.default_num
                 local args = {
                     M.opts.vectorcode_exe,
                     "query",
                     "--project_root",
-                    get_summary_dir(),
+                    summary_dir,
                     "--pipe",
                     "-n",
-                    tostring(action.count or 10),
+                    tostring(count),
+                    "--",
                 }
-                if not vim.islist(action.keywords or {}) or #(action.keywords or {}) == 0 then
-                    return cb({
-                        status = "error",
-                        data = "You must provide a non-empty list of keywords to search for memories.",
-                    })
+                for _, kw in ipairs(action.keywords) do
+                    if type(kw) == "string" and kw ~= "" then
+                        table.insert(args, kw)
+                    end
                 end
-                vim.list_extend(args, action.keywords or {})
-                cb = vim.schedule_wrap(cb)
+
+                local scheduled_reply = vim.schedule_wrap(reply)
                 vim.system(args, {}, function(out)
-                    local ok, result = pcall(vim.json.decode, out.stdout, { luanil = { object = true, array = true } })
-                    if ok then
-                        cb({ status = "success", data = result })
+                    local ok, result = pcall(vim.json.decode, out.stdout or "", {
+                        luanil = { object = true, array = true },
+                    })
+                    if ok and type(result) == "table" then
+                        scheduled_reply({ status = "success", data = result })
                     else
-                        cb({ status = "error", data = out.stderr })
+                        scheduled_reply({
+                            status = "error",
+                            data = (out.stderr and out.stderr ~= "" and out.stderr)
+                                or "Failed to decode VectorCode output",
+                        })
                     end
                 end)
             end,
         },
         output = {
-            error = function(self, agent, cmd, stderr, stdout)
-                local chat = agent.chat
-                local errors = vim.iter(stderr):flatten():join("\n")
-                log:debug("[Memory Tool] Error output: %s", stderr)
+            ---@param self CodeCompanion.Tools.Tool
+            ---@param stderr table|string|nil
+            ---@param meta { tools: CodeCompanion.Tools, cmd: table }
+            error = function(self, stderr, meta)
+                local chat = meta and meta.tools and meta.tools.chat
+                if not chat then
+                    return
+                end
+                local errors = type(stderr) == "table" and vim.iter(stderr):flatten():join("\n")
+                    or tostring(stderr or "Unknown error")
+                log:debug("[Chat History Tool] Error output: %s", errors)
 
                 local error_output = string.format(
-                    [[**Memory Tool**: Ran with an error:
+                    [[**%s**: Ran with an error:
 
 ````txt
 %s
 ````]],
+                    tool_name,
                     errors
                 )
-                chat:add_tool_output(self, error_output)
+                chat:add_tool_output(self, { content = error_output })
             end,
-            ---@param agent CodeCompanion.Agent
-            ---@param cmd table
-            ---@param stdout table
-            success = function(self, agent, cmd, stdout)
-                ---@type VectorCode.Result[]
-                stdout = stdout[1]
-
-                if #stdout == 0 then
-                    agent.chat:add_tool_output(self, "The memory tool found 0 memories.")
+            ---@param self CodeCompanion.Tools.Tool
+            ---@param stdout table|nil
+            ---@param meta { tools: CodeCompanion.Tools, cmd: table }
+            success = function(self, stdout, meta)
+                local chat = meta and meta.tools and meta.tools.chat
+                if not chat then
                     return
                 end
-                for i, result in ipairs(stdout) do
-                    local user_message = ""
-                    if i == 1 then
-                        user_message = string.format("Retrieved %d memories.", #stdout)
-                    end
-                    agent.chat:add_tool_output(
-                        self,
-                        string.format("<memory>\n%s\n</memory>", result.document),
-                        user_message
-                    )
+
+                ---@type VectorCode.Result[]
+                local results = type(stdout) == "table" and stdout[1] or nil
+                if type(results) ~= "table" or #results == 0 then
+                    chat:add_tool_output(self, { content = "No matching past conversation summaries were found." })
+                    return
                 end
+
+                local blocks = {}
+                for _, result in ipairs(results) do
+                    if type(result) == "table" and type(result.document) == "string" then
+                        table.insert(blocks, string.format("<memory>\n%s\n</memory>", result.document))
+                    end
+                end
+
+                if #blocks == 0 then
+                    chat:add_tool_output(self, { content = "No matching past conversation summaries were found." })
+                    return
+                end
+
+                chat:add_tool_output(self, {
+                    content = table.concat(blocks, "\n\n"),
+                })
             end,
         },
     }

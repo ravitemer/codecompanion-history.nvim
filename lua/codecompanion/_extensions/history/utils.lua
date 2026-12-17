@@ -1,5 +1,51 @@
----@diagnostic disable: deprecated
 local M = {}
+
+---Extract plain text safely from a message's `content` field.
+---Handles strings, nil, Anthropic-style `{ content = "..." }` tables, and content-block arrays.
+---@param content any
+---@return string
+function M.extract_text_content(content)
+    if type(content) == "string" then
+        return content
+    end
+    if type(content) ~= "table" then
+        return ""
+    end
+    if type(content.content) == "string" then
+        return content.content
+    end
+    if type(content.text) == "string" then
+        return content.text
+    end
+    local parts = {}
+    for _, block in ipairs(content) do
+        if type(block) == "string" then
+            table.insert(parts, block)
+        elseif type(block) == "table" then
+            if type(block.text) == "string" then
+                table.insert(parts, block.text)
+            elseif type(block.content) == "string" then
+                table.insert(parts, block.content)
+            end
+        end
+    end
+    return table.concat(parts, "\n")
+end
+
+---Truncate a UTF-8 string safely by character count (never splitting multi-byte sequences).
+---@param str string
+---@param max_chars number
+---@param suffix? string
+---@return string
+function M.truncate_utf8(str, max_chars, suffix)
+    if type(str) ~= "string" then
+        return ""
+    end
+    if vim.fn.strchars(str) <= max_chars then
+        return str
+    end
+    return vim.fn.strcharpart(str, 0, max_chars) .. (suffix or "")
+end
 
 function M.remove_duplicates(list)
     local seen = {}
@@ -52,7 +98,7 @@ function M.get_editor_info()
 
     for _, buf in ipairs(buffers) do
         -- Only include valid files (non-empty name and empty buftype)
-        local buftype = vim.api.nvim_buf_get_option(buf.bufnr, "buftype")
+        local buftype = vim.bo[buf.bufnr].buftype
         if buf.name ~= "" and buftype == "" then
             ---@type CodeCompanion.History.BufferInfo
             local buffer_info = {
@@ -65,7 +111,7 @@ function M.get_editor_info()
                 lastused = buf.lastused,
                 windows = buf.windows,
                 winnr = buf.windows[1], -- Primary window showing this buffer
-                filetype = vim.api.nvim_buf_get_option(buf.bufnr, "filetype"),
+                filetype = vim.bo[buf.bufnr].filetype,
                 line_count = vim.api.nvim_buf_line_count(buf.bufnr),
             }
 

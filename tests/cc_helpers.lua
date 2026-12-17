@@ -16,14 +16,11 @@ local function mock_config()
 end
 
 ---Set up the CodeCompanion plugin with test configuration
----@return nil
+---@return table
 Helpers.setup_plugin = function(config)
     local test_config = require("tests.cc_config")
-    --INFO: Don't know why config is not updated with codecompanion.setup() but needs these 2 lines
-    local config_module = mock_config()
-    config_module.setup(vim.tbl_deep_extend("force", test_config, config or {}))
     local codecompanion = require("codecompanion")
-    codecompanion.setup(vim.tbl_deep_extend("force", test_config, config or {}))
+    codecompanion.setup(vim.tbl_deep_extend("force", vim.deepcopy(test_config), config or {}))
     return codecompanion
 end
 

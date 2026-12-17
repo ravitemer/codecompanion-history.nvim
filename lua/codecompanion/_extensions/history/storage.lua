@@ -134,11 +134,11 @@ function Storage:_update_index_entry(chat_data)
     -- Ensure we have a table to work with
     local index = index_result.data or {}
 
-    -- Calculate message count and token estimate
+    -- Calculate message count and token estimate (safe for table/multimodal msg.content)
     local message_count = #(chat_data.messages or {})
     local total_chars = 0
     for _, msg in ipairs(chat_data.messages or {}) do
-        total_chars = total_chars + #(msg.content or "")
+        total_chars = total_chars + #utils.extract_text_content(msg.content)
     end
     local token_estimate = math.floor(total_chars / 4)
 
@@ -147,7 +147,7 @@ function Storage:_update_index_entry(chat_data)
         save_id = chat_data.save_id,
         title = chat_data.title,
         updated_at = chat_data.updated_at,
-        model = chat_data.settings and chat_data.settings.model or "unknown",
+        model = chat_data.model or (chat_data.settings and chat_data.settings.model) or "unknown",
         adapter = chat_data.adapter or "unknown",
         message_count = message_count,
         token_estimate = token_estimate,
@@ -253,6 +253,64 @@ local function validate_chat_object(chat)
     return true
 end
 
+---Resolve the active model name across HTTP and ACP adapters
+---@param chat CodeCompanion.History.Chat
+---@return string|nil
+local function get_chat_model(chat)
+    if chat.settings and type(chat.settings.model) == "string" and chat.settings.model ~= "" then
+        return chat.settings.model
+    end
+    if chat.adapter then
+        local ok_au, adapter_utils = pcall(require, "codecompanion.adapters.utils")
+        if ok_au and adapter_utils and type(adapter_utils.model) == "function" then
+            local ok_m, m = pcall(adapter_utils.model, chat.adapter)
+            if ok_m and type(m) == "string" and m ~= "" then
+                return m
+            end
+        end
+    end
+    if chat.acp_connection and chat.acp_connection._models and chat.acp_connection._models.currentModelId then
+        return chat.acp_connection._models.currentModelId
+    end
+    return nil
+end
+
+---Capture rendered UI lines (supporting both buffer and v20 split-input layouts)
+---@param chat CodeCompanion.History.Chat
+---@return string[]|nil
+local function capture_ui_lines(chat)
+    if not chat.bufnr or not vim.api.nvim_buf_is_valid(chat.bufnr) then
+        return nil
+    end
+    if not chat.prompt or type(chat.prompt.get_session_lines) ~= "function" then
+        return nil
+    end
+    if chat.builder and type(chat.builder.flush) == "function" then
+        pcall(chat.builder.flush, chat.builder)
+    end
+    local ok, lines = pcall(chat.prompt.get_session_lines, chat.prompt)
+    if not ok or type(lines) ~= "table" then
+        return nil
+    end
+    local ok_title, title_ui = pcall(require, "codecompanion.interactions.chat.ui.title")
+    if ok_title and title_ui and type(title_ui.remove_title_line) == "function" and chat.ui then
+        lines = title_ui.remove_title_line(chat.ui, { lines = lines })
+    end
+    return lines
+end
+
+---Serialize tool registry cleanly (matching CodeCompanion v20 sessions/serializer.lua)
+---@param registry table|nil
+---@return { groups: table<string, string[]>, items: string[] }
+local function encode_tools(registry)
+    local items = vim.tbl_keys((registry and registry.in_use) or {})
+    table.sort(items)
+    return {
+        groups = vim.deepcopy((registry and registry.groups) or {}),
+        items = items,
+    }
+end
+
 ---Save a chat to storage falling back to the last chat if none is provided
 ---@param chat? CodeCompanion.History.Chat
 function Storage:save_chat(chat)
@@ -271,23 +329,32 @@ function Storage:save_chat(chat)
     end
 
     log:trace("Saving chat: %s", chat.opts.save_id)
-    local cwd = chat.opts.cwd or vim.fn.getcwd()
+    local winid = chat.bufnr and vim.fn.bufwinid(chat.bufnr) or -1
+    local cwd = chat.opts.cwd or (winid ~= -1 and vim.fn.getcwd(winid)) or vim.fn.getcwd()
+    local title = (chat.opts and chat.opts.title) or (chat.title and chat.title ~= "" and chat.title or nil)
+    local model = get_chat_model(chat)
+
     -- Create chat data object requiring valid types
     ---@type CodeCompanion.History.ChatData
     local chat_data = {
         save_id = chat.opts.save_id,
-        title = chat.opts.title,
+        title = title,
         messages = chat.messages or {},
         settings = chat.settings or {},
         adapter = chat.adapter and chat.adapter.name or "unknown",
+        model = model,
         updated_at = os.time(),
         context_items = chat.context_items or {},
+        tools = encode_tools(chat.tool_registry),
         schemas = (chat.tool_registry and chat.tool_registry.schemas) or {},
         in_use = (chat.tool_registry and chat.tool_registry.in_use) or {},
         cycle = chat.cycle or 1,
+        tokens = chat.tokens,
         title_refresh_count = chat.opts.title_refresh_count or 0,
         cwd = cwd,
         project_root = utils.find_project_root(cwd),
+        ui_lines = capture_ui_lines(chat),
+        acp_session_id = (chat.acp_connection and chat.acp_connection.session_id) or chat.acp_session_id or nil,
     }
 
     -- Save chat to file

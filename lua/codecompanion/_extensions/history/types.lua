@@ -26,6 +26,7 @@
 ---@class CodeCompanion.History.MemoryOpts
 ---@field auto_create_memories_on_summary_generation boolean Should vectorize summaries as they are created
 ---@field vectorcode_exe string VectorCode executable
+---@field tool_name? string Tool name registered in CodeCompanion (default: "chat_history" to avoid colliding with built-in "memory")
 ---@field tool_opts CodeCompanion.History.MemoryTool.Opts
 ---@field notify boolean whether to enable notification
 ---@field index_on_startup boolean whether to perform indexing when this plugin is loaded.
@@ -47,6 +48,7 @@
 ---@field summary? CodeCompanion.History.SummaryOpts Summary-related options
 ---@field memory? CodeCompanion.History.MemoryOpts
 ---@field picker_keymaps? {rename?: table, delete?: table, duplicate?: table}
+---@field dir_to_save? string Directory path to save the chats
 ---@field chat_filter? fun(chat_data: CodeCompanion.History.ChatIndexData): boolean Filter function for browsing chats
 
 ---@class CodeCompanion.History.ChatMessage
@@ -62,15 +64,20 @@
 ---@field updated_at number
 ---@field settings table
 ---@field adapter string
+---@field model? string
 ---@field refs? table -- Deprecated: for backward compatibility with old chats
 ---@field context_items? table -- New: replaces refs
+---@field tools? { groups?: table<string, string[]>, items?: string[] }
 ---@field schemas? table
 ---@field in_use? table
 ---@field name? string
 ---@field cycle number
+---@field tokens? number
 ---@field title_refresh_count? number
 ---@field cwd string Current working directory when chat was saved
 ---@field project_root string Project root directory when chat was saved
+---@field ui_lines? string[] Rendered chat UI lines for exact restoration (buffer & split layouts)
+---@field acp_session_id? string ACP session ID for resuming agent sessions
 
 ---@class CodeCompanion.History.ChatIndexData
 ---@field title string

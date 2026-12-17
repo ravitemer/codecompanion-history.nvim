@@ -1,7 +1,6 @@
-local client = require("codecompanion.http")
 local config = require("codecompanion.config")
 local log = require("codecompanion._extensions.history.log")
-local schema = require("codecompanion.schema")
+local utils = require("codecompanion._extensions.history.utils")
 
 local CONSTANTS = {
     STATUS_ERROR = "error",
@@ -22,7 +21,55 @@ function TitleGenerator.new(opts)
     return self --[[@as CodeCompanion.History.TitleGenerator]]
 end
 
----Count user messages in chat (excluding tagged/reference messages)
+---Check whether a message is an actual conversation message (excluding rules, context, hidden, and tagged messages)
+---@param msg table
+---@param user_only? boolean
+---@return boolean
+local function is_relevant_message(msg, user_only)
+    if type(msg) ~= "table" then
+        return false
+    end
+    local is_relevant_role
+    if user_only then
+        is_relevant_role = msg.role == config.constants.USER_ROLE
+    else
+        is_relevant_role = msg.role == config.constants.USER_ROLE or msg.role == config.constants.LLM_ROLE
+    end
+    if not is_relevant_role then
+        return false
+    end
+
+    if msg.opts and msg.opts.visible == false then
+        return false
+    end
+    if msg.opts and (msg.opts.tag or msg.opts.reference or msg.opts.context_id) then
+        return false
+    end
+    if msg._meta and msg._meta.tag then
+        return false
+    end
+    if msg.context and msg.context.id then
+        return false
+    end
+
+    local text = utils.extract_text_content(msg.content)
+    return vim.trim(text) ~= ""
+end
+
+---Resolve existing non-empty title from either history opts or native CodeCompanion chat.title
+---@param chat CodeCompanion.History.Chat
+---@return string|nil
+local function get_existing_title(chat)
+    if chat.opts and chat.opts.title and chat.opts.title ~= "" then
+        return chat.opts.title
+    end
+    if chat.title and chat.title ~= "" then
+        return chat.title
+    end
+    return nil
+end
+
+---Count user messages in chat (excluding tagged/reference/context/hidden messages)
 ---@param chat CodeCompanion.History.Chat
 ---@return number
 function TitleGenerator:_count_user_messages(chat)
@@ -30,18 +77,13 @@ function TitleGenerator:_count_user_messages(chat)
         return 0
     end
 
-    local user_messages = vim.tbl_filter(function(msg)
-        return msg.role == config.constants.USER_ROLE
-    end, chat.messages)
-
-    local actual_user_messages = vim.tbl_filter(function(msg)
-        local has_content = msg.content and vim.trim(msg.content) ~= ""
-        return has_content
-            and not (msg.opts and msg.opts.tag)
-            and not (msg.opts and (msg.opts.reference or msg.opts.context_id))
-    end, user_messages)
-
-    return #actual_user_messages
+    local count = 0
+    for _, msg in ipairs(chat.messages) do
+        if is_relevant_message(msg, true) then
+            count = count + 1
+        end
+    end
+    return count
 end
 
 ---Check if title should be generated or refreshed
@@ -52,14 +94,14 @@ function TitleGenerator:should_generate(chat)
         return false, false
     end
 
-    if not chat.opts.title then
+    if not get_existing_title(chat) then
         return true, false
     end
 
     local refresh_opts = self.opts.title_generation_opts or {}
     if refresh_opts.refresh_every_n_prompts and refresh_opts.refresh_every_n_prompts > 0 then
         local user_message_count = self:_count_user_messages(chat)
-        local refresh_count = chat.opts.title_refresh_count or 0
+        local refresh_count = (chat.opts and chat.opts.title_refresh_count) or 0
         local max_refreshes = refresh_opts.max_refreshes or 3
 
         if
@@ -76,49 +118,43 @@ end
 
 ---Generate title for chat
 ---@param chat CodeCompanion.History.Chat The chat object containing messages and ID
----@param callback fun(title: string|nil) Callback function to receive the generated title
+---@param callback fun(title: string|nil, error_msg?: string|nil) Callback function to receive the generated title
 ---@param is_refresh? boolean Whether this is a title refresh (default: false)
+---@return table|nil request_handle Optional request handle with `:cancel()` when using Background API
 function TitleGenerator:generate(chat, callback, is_refresh)
     if not self.opts.auto_generate_title then
-        return
+        return nil
     end
 
     is_refresh = is_refresh or false
 
-    -- Early return for disabled auto-generation, but allow refresh if explicitly requested
-    if not is_refresh and chat.opts.title then
-        log:trace("Using existing chat title: %s", chat.opts.title)
-        return callback(chat.opts.title)
+    -- Early return when a title already exists, unless this is an explicit refresh
+    local existing_title = get_existing_title(chat)
+    if not is_refresh and existing_title then
+        log:trace("Using existing chat title: %s", existing_title)
+        callback(existing_title)
+        return nil
     end
 
     -- Return early if no messages or messages is nil
     if not chat.messages or #chat.messages == 0 then
         log:trace("No messages found in chat, skipping title generation")
-        return callback(nil)
+        callback(nil)
+        return nil
     end
 
-    -- Filter relevant messages (both user and assistant, excluding tagged/reference messages)
+    -- Filter relevant messages (both user and assistant, excluding tagged/context/rules/hidden messages)
     local relevant_messages = vim.tbl_filter(function(msg)
-        -- Include user and assistant messages with actual content
-        local has_content = msg.content and vim.trim(msg.content) ~= ""
-        local is_relevant_role = msg.role == config.constants.USER_ROLE or msg.role == config.constants.LLM_ROLE
-        local not_tagged = not (msg.opts and (msg.opts.tag or msg.opts.reference or msg.opts.context_id))
-        return has_content and is_relevant_role and not_tagged
+        return is_relevant_message(msg, false)
     end, chat.messages)
 
     if #relevant_messages == 0 then
         log:trace("No relevant messages found in chat, skipping title generation")
-        return callback(nil)
+        callback(nil)
+        return nil
     end
 
-    -- Show appropriate feedback only after validation
-    if is_refresh then
-        callback("Refreshing title...")
-    else
-        callback("Deciding title...")
-    end
-
-    -- Extract conversation content based on whether this is a refresh or initial generation
+    -- Extract conversation content BEFORE emitting UI feedback so empty/invalid chats don't flash "Deciding title..."
     local conversation_context = ""
 
     if is_refresh then
@@ -130,13 +166,8 @@ function TitleGenerator:generate(chat, callback, is_refresh)
         for i = start_index, #relevant_messages do
             local msg = relevant_messages[i]
             local role_prefix = msg.role == config.constants.USER_ROLE and "User" or "Assistant"
-            local content = vim.trim(msg.content)
-
-            -- Truncate individual message if too long
-            if #content > 1000 then
-                content = content:sub(1, 1000) .. " [truncated]"
-            end
-
+            local content = vim.trim(utils.extract_text_content(msg.content))
+            content = utils.truncate_utf8(content, 1000, " [truncated]")
             table.insert(recent_messages, role_prefix .. ": " .. content)
         end
 
@@ -153,34 +184,34 @@ function TitleGenerator:generate(chat, callback, is_refresh)
 
         if not first_user_msg then
             log:trace("No user message found in chat, skipping title generation")
-            return callback(nil)
+            callback(nil)
+            return nil
         end
 
-        local content = vim.trim(first_user_msg.content)
-
-        -- Truncate individual message if too long
-        if #content > 1000 then
-            content = content:sub(1, 1000) .. " [truncated]"
-        end
-
+        local content = vim.trim(utils.extract_text_content(first_user_msg.content))
+        content = utils.truncate_utf8(content, 1000, " [truncated]")
         conversation_context = "User: " .. content
     end
 
-    -- Truncate total content if too long
-    if #conversation_context > 10000 then
-        conversation_context = conversation_context:sub(1, 10000) .. "\n[conversation truncated]"
+    conversation_context = utils.truncate_utf8(conversation_context, 10000, "\n[conversation truncated]")
+
+    -- Show appropriate feedback only after all validations succeed
+    if is_refresh then
+        callback("Refreshing title...")
+    else
+        callback("Deciding title...")
     end
 
     log:trace(
         "Generating title for chat with save_id: %s (refresh: %s)",
-        chat.opts.save_id or "N/A",
+        (chat.opts and chat.opts.save_id) or "N/A",
         tostring(is_refresh)
     )
 
     -- Create prompt for title generation
     local prompt
     if is_refresh then
-        local original_title = chat.opts.title or "Unknown"
+        local original_title = existing_title or "Unknown"
         prompt = string.format(
             [[The conversation has evolved since the original title was generated. Based on the recent conversation below, generate a new concise title (max 5 words) that better reflects the current topic.
 
@@ -215,125 +246,155 @@ Title:]],
         )
     end
 
-    self:_make_adapter_request(chat, prompt, callback)
+    return self:_make_adapter_request(chat, prompt, callback)
+end
+
+---Clean up a generated title string
+---@param raw string
+---@return string
+local function clean_generated_title(raw)
+    local title = vim.trim(raw or "")
+    -- Strip wrapping quotes if the model added them
+    title = title:match("^[\"']?(.-)[\"']?$") or title
+    -- Collapse newlines into spaces
+    title = title:gsub("[\r\n]+", " ")
+    return vim.trim(title)
+end
+
+---Resolve the adapter and settings for a background history request (title or summary)
+---@param chat CodeCompanion.History.Chat
+---@param opts table
+---@return CodeCompanion.HTTPAdapter|nil adapter
+---@return table|nil settings
+---@return string|nil error_msg
+local function resolve_request_adapter(chat, opts, purpose)
+    local adapters = require("codecompanion.adapters")
+    local adapter
+    local target_settings
+
+    if opts.adapter then
+        local ok, resolved = pcall(adapters.resolve, opts.adapter)
+        if not ok or not resolved then
+            return nil,
+                nil,
+                string.format("Failed to resolve adapter '%s': %s", tostring(opts.adapter), tostring(resolved))
+        end
+        adapter = vim.deepcopy(resolved)
+        -- When overriding adapter, do NOT leak the original chat adapter's settings
+        target_settings = opts.model and { model = opts.model } or nil
+    else
+        if not chat.adapter then
+            return nil, nil, "No adapter available on chat for " .. purpose
+        end
+        adapter = vim.deepcopy(chat.adapter)
+        target_settings = opts.model and { model = opts.model } or vim.deepcopy(chat.settings)
+    end
+
+    if adapter.type == "acp" then
+        return nil,
+            nil,
+            string.format("ACP adapters are not supported for %s. Configure an HTTP-based adapter in opts.", purpose)
+    end
+
+    return adapter, target_settings, nil
 end
 
 ---@param chat CodeCompanion.History.Chat
 ---@param prompt string
----@param callback fun(title: string|nil, error_msg: string|nil)
+---@param callback fun(title: string|nil, error_msg?: string|nil)
+---@return table|nil request_handle
 function TitleGenerator:_make_adapter_request(chat, prompt, callback)
     log:trace("Making adapter request for title generation")
     local opts = self.opts.title_generation_opts or {}
-    local adapter = vim.deepcopy(chat.adapter) --[[@as CodeCompanion.HTTPAdapter | CodeCompanion.ACPAdapter]]
-    local settings = vim.deepcopy(chat.settings)
-    local adapters = require("codecompanion.adapters")
-    if opts.adapter then
-        adapter = adapters.resolve(opts.adapter)
+
+    local adapter, target_settings, resolve_err = resolve_request_adapter(chat, opts, "title generation")
+    if not adapter then
+        return callback(nil, resolve_err)
     end
-    -- Early return for ACP adapters like gemini-cli or claude-code
-    if adapter.type == "acp" then
-        return callback(
-            nil,
-            "ACP adapters are not supported for title generation. Configure `title_generation_opts.adapter` to use an HTTP-based adapter."
-        )
-    end
-    if opts.model then
-        settings = schema.get_default(adapter, { model = opts.model })
-    end
-    settings = vim.deepcopy(adapter:map_schema_to_params(settings))
-    settings.opts.stream = false
-    local payload = {
-        messages = adapter:map_roles({
-            { role = "user", content = prompt },
-        }),
+
+    local messages = {
+        { role = config.constants.USER_ROLE, content = prompt },
     }
-    client.new({ adapter = settings }):request(payload, {
+
+    local function handle_parsed_result(result)
+        if not result then
+            return callback(nil, "Empty response while generating title")
+        end
+        if result.status == CONSTANTS.STATUS_SUCCESS then
+            local content = result.output and result.output.content or ""
+            local title = clean_generated_title(utils.extract_text_content(content))
+            if title == "" then
+                return callback(nil, "Empty title returned by adapter")
+            end
+            log:trace("Successfully generated title: %s", title)
+            return callback(title)
+        elseif result.status == CONSTANTS.STATUS_ERROR then
+            local err_msg = tostring(result.output or "Unknown adapter error")
+            log:error("Title generation error: %s", err_msg)
+            return callback(nil, err_msg)
+        end
+        return callback(nil, "Unexpected response while generating title")
+    end
+
+    -- Prefer CodeCompanion v20's native Background runner (handles stream=false, schema mapping, and v20 parse_chat)
+    local ok_bg, Background = pcall(require, "codecompanion.interactions.background")
+    if ok_bg and Background and Background.new then
+        local bg = Background.new({
+            adapter = adapter,
+            settings = target_settings,
+        })
+        if not bg then
+            return callback(nil, "Failed to initialize CodeCompanion background runner for title generation")
+        end
+        return bg:ask(messages, {
+            method = "async",
+            silent = true,
+            on_done = function(result)
+                handle_parsed_result(result)
+            end,
+            on_error = function(err)
+                local err_msg = type(err) == "table" and (err.stderr or err.message or vim.inspect(err))
+                    or tostring(err or "Unknown error")
+                log:error("Title generation error: %s", err_msg)
+                callback(nil, err_msg)
+            end,
+        })
+    end
+
+    -- Fallback for older CodeCompanion versions without interactions.background
+    local client = require("codecompanion.http")
+    local schema = require("codecompanion.schema")
+    local adapters = require("codecompanion.adapters")
+    local resolved_settings = schema.get_default(adapter, target_settings)
+    local mapped = vim.deepcopy(adapter:map_schema_to_params(resolved_settings))
+    if mapped.opts then
+        mapped.opts.stream = false
+    end
+    local payload = {
+        messages = adapter:map_roles(messages),
+    }
+    client.new({ adapter = mapped }):request(payload, {
         callback = function(err, data, _adapter)
             if err and err.stderr ~= "{}" then
-                log:error("Title generation error: %s", err.stderr)
-                vim.notify("Error while generating title: " .. err.stderr)
-                return callback(nil)
+                local err_msg = tostring(err.stderr or err.message or "Unknown HTTP error")
+                log:error("Title generation error: %s", err_msg)
+                return callback(nil, err_msg)
             end
-            if data then
-                local result = nil
-                if _adapter.handlers.chat_output then
-                    result = _adapter.handlers.chat_output(_adapter, data)
-                else
-                   result = adapters.call_handler(_adapter, "parse_chat", data)
-                end
-                if result and result.status then
-                    if result.status == CONSTANTS.STATUS_SUCCESS then
-                        local title = vim.trim(result.output.content or "")
-                        log:trace("Successfully generated title: %s", title)
-                        return callback(title)
-                    elseif result.status == CONSTANTS.STATUS_ERROR then
-                        log:error("Title generation error: %s", result.output)
-                        vim.notify("Error while generating title: " .. result.output)
-                        return callback(nil)
-                    end
-                end
+            if not data then
+                return callback(nil, "No data received while generating title")
             end
+            local result
+            if adapters.call_handler then
+                result = adapters.call_handler(_adapter, "parse_chat", { data = data })
+            elseif _adapter.handlers and _adapter.handlers.chat_output then
+                result = _adapter.handlers.chat_output(_adapter, data)
+            end
+            handle_parsed_result(result)
         end,
     }, {
         silent = true,
     })
+    return nil
 end
-
--- ---Make request to Groq API
--- ---@private
--- ---@param prompt string The prompt for title generation
--- ---@param callback function Callback to receive the title
--- function TitleGenerator:_make_groq_request(prompt, callback)
--- 	-- Check for API key
--- 	local api_key = os.getenv("GROQ_API_KEY")
--- 	if not api_key then
--- 		vim.notify("GROQ_API_KEY environment variable not set", vim.log.levels.ERROR)
--- 		return callback(nil)
--- 	end
--- 	client.static.opts.post.default({
--- 		url = "https://api.groq.com/openai/v1/chat/completions",
--- 		headers = {
--- 			["Authorization"] = "Bearer " .. os.getenv("GROQ_API_KEY"),
--- 			["Content-Type"] = "application/json",
--- 		},
--- 		body = vim.json.encode({
--- 			messages = {
--- 				{ role = "user", content = prompt },
--- 			},
--- 			model = "llama-3.3-70b-versatile",
--- 		}),
--- 		callback = function(response)
--- 			vim.schedule(function()
--- 				if not response then
--- 					return callback(nil)
--- 				end
-
--- 				-- Handle HTTP errors
--- 				if response.status < 200 or response.status >= 300 then
--- 					vim.notify("Failed to generate title: " .. response.body, vim.log.levels.ERROR)
--- 					return callback(nil)
--- 				end
-
--- 				-- Parse response
--- 				local ok, data = pcall(vim.json.decode, response.body)
--- 				if not ok or not data or not data.choices or not data.choices[1] or not data.choices[1].message then
--- 					vim.notify("Failed to generate title: Invalid response", vim.log.levels.ERROR)
--- 					return callback(nil)
--- 				end
-
--- 				-- Clean up title
--- 				local title = data.choices[1].message.content
--- 				title = title:gsub('"', ""):gsub("^%s*(.-)%s*$", "%1")
--- 				callback(title)
--- 			end)
--- 		end,
--- 		error = function(err)
--- 			vim.schedule(function()
--- 				vim.notify("Failed to generate title: " .. err, vim.log.levels.ERROR)
--- 				callback(nil)
--- 			end)
--- 		end,
--- 	})
--- end
 
 return TitleGenerator
