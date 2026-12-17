@@ -1,5 +1,9 @@
 local M = {}
 
+local EMPTY_DICT_MT = getmetatable(vim.empty_dict())
+local save_id_seq = 0
+local save_id_last_sec = 0
+
 ---Extract plain text safely from a message's `content` field.
 ---Handles strings, nil, Anthropic-style `{ content = "..." }` tables, and content-block arrays.
 ---@param content any
@@ -47,35 +51,51 @@ function M.truncate_utf8(str, max_chars, suffix)
     return vim.fn.strcharpart(str, 0, max_chars) .. (suffix or "")
 end
 
-function M.remove_duplicates(list)
-    local seen = {}
-    local result = {}
-    for _, item in ipairs(list) do
-        if not seen[item] then
-            seen[item] = true
-            table.insert(result, item)
-        end
+---Validate a chat/summary ID to prevent path traversal or invalid filesystem names.
+---@param id any
+---@return boolean
+function M.is_valid_id(id)
+    if type(id) ~= "string" or id == "" then
+        return false
     end
-    return result
+    if id == "." or id == ".." then
+        return false
+    end
+    if id:find("[/\\]") or id:find("%z") or id:find("%.%.") or id:find("[%c]") then
+        return false
+    end
+    return true
 end
---- Format a Unix timestamp into a time string (HH:MM:SS).
----@param timestamp number Unix timestamp
----@return string Formatted time string in HH:MM:SS format
-function M.format_time(timestamp)
-    if type(timestamp) ~= "number" then
-        error("Invalid timestamp: expected a number")
-    end
 
-    local formatted_time = os.date("%H:%M:%S", timestamp)
-    return tostring(formatted_time) -- Ensure the return type is explicitly a string
+---Generate a collision-resistant save_id unique both within the same second and across concurrent Neovim instances.
+---@return string
+function M.generate_save_id()
+    local now = os.time()
+    if now == save_id_last_sec then
+        save_id_seq = save_id_seq + 1
+    else
+        save_id_last_sec = now
+        save_id_seq = 1
+    end
+    return string.format("%d_%d_%d", now, vim.uv.os_getpid(), save_id_seq)
+end
+
+---Ensure an empty Lua table encodes as JSON `{}` (not `[]`) when used as a key-value map.
+---@param tbl table
+---@return table
+function M.as_json_object(tbl)
+    if type(tbl) == "table" and vim.tbl_isempty(tbl) then
+        return vim.empty_dict()
+    end
+    return tbl
 end
 
 -- Format timestamp to human readable relative time
 ---@param timestamp number Unix timestamp
----@return string Relative time string (e.g. "5m ago", "2h ago")
+---@return string Relative time string (e.g. "5m", "2h")
 function M.format_relative_time(timestamp)
     local now = os.time()
-    local diff = now - timestamp
+    local diff = math.max(0, now - (timestamp or now))
 
     if diff < 60 then
         return diff .. "s"
@@ -143,25 +163,41 @@ function M.get_editor_info()
     }
 end
 
+---Recursively strip non-JSON-serializable values (`function`, `userdata`, `thread`) and guard against cycles.
 ---@param obj any The object to process
----@return any The object with functions removed
-function M.remove_functions(obj)
-    if type(obj) ~= "table" then
+---@param seen? table<table, boolean> Active recursion stack for cycle detection
+---@return any The sanitized object
+function M.remove_functions(obj, seen)
+    local t = type(obj)
+    if t == "function" or t == "userdata" or t == "thread" then
+        return nil
+    end
+    if t ~= "table" then
         return obj
     end
 
-    -- Check if this is an empty dict and preserve its metatable
-    local mt = getmetatable(obj)
-    local is_empty_dict = mt == vim._empty_dict_mt
+    seen = seen or {}
+    if seen[obj] then
+        return nil
+    end
+    seen[obj] = true
+
+    -- Preserve vim.empty_dict() metatable without relying on private internal globals
+    local is_empty_dict = getmetatable(obj) == EMPTY_DICT_MT
 
     local new_obj = {}
     for k, v in pairs(obj) do
-        if type(v) ~= "function" then
-            new_obj[k] = M.remove_functions(v)
+        local vt = type(v)
+        if vt ~= "function" and vt ~= "userdata" and vt ~= "thread" then
+            local sanitized = M.remove_functions(v, seen)
+            if sanitized ~= nil then
+                new_obj[k] = sanitized
+            end
         end
     end
 
-    -- If original was an empty dict and new obj is empty, preserve the metatable
+    seen[obj] = nil
+
     if is_empty_dict and vim.tbl_isempty(new_obj) then
         return vim.empty_dict()
     end
@@ -177,18 +213,50 @@ function M.fire(event, opts)
     vim.api.nvim_exec_autocmds("User", { pattern = "CodeCompanionHistory" .. event, data = opts })
 end
 
--- File I/O utility functions
+---Return file mtime `{ sec, nsec }` or nil if path does not exist.
+---@param file_path string
+---@return { sec: number, nsec: number }|nil
+function M.file_mtime(file_path)
+    local stat = vim.uv.fs_stat(file_path)
+    return stat and stat.mtime or nil
+end
+
+---Check if a file or directory exists on disk.
+---@param path string
+---@return boolean
+function M.path_exists(path)
+    return vim.uv.fs_stat(path) ~= nil
+end
+
+---Ensure a directory exists (creates parent directories recursively).
+---@param dir_path string
+---@return boolean ok
+---@return string|nil error
+function M.ensure_dir(dir_path)
+    if vim.fn.isdirectory(dir_path) == 1 then
+        return true, nil
+    end
+    local ok, err = pcall(vim.fn.mkdir, dir_path, "p")
+    if not ok then
+        return false, tostring(err)
+    end
+    if vim.fn.isdirectory(dir_path) ~= 1 then
+        return false, "Failed to create directory: " .. dir_path
+    end
+    return true, nil
+end
+
+-- File I/O utility functions (pure vim.uv / vim.fs — no plenary.nvim required)
+
 ---Read and decode a JSON file
 ---@param file_path string Path to the file
 ---@return {ok: boolean, data: table|nil, error: string|nil} Result
 function M.read_json(file_path)
-    -- Use read_file to get the content
     local file_result = M.read_file(file_path)
     if not file_result.ok then
         return { ok = false, data = nil, error = file_result.error }
     end
 
-    -- Parse JSON content
     local success, data = pcall(vim.json.decode, file_result.data, { luanil = { object = true, array = true } })
     if not success then
         return { ok = false, data = nil, error = "Failed to parse JSON: " .. tostring(data) }
@@ -197,102 +265,133 @@ function M.read_json(file_path)
     return { ok = true, data = data, error = nil }
 end
 
----Read content from a file
+---Read content from a file safely via vim.uv
 ---@param file_path string Path to the file
 ---@return {ok: boolean, data: string|nil, error: string|nil} Result
 function M.read_file(file_path)
-    local Path = require("plenary.path")
-    local path = Path:new(file_path)
-
-    if not path:exists() then
-        return { ok = false, data = nil, error = "File does not exist: " .. file_path }
+    local fd, open_err, open_code = vim.uv.fs_open(file_path, "r", 438)
+    if not fd then
+        if open_code == "ENOENT" then
+            return { ok = false, data = nil, error = "File does not exist: " .. file_path }
+        end
+        return { ok = false, data = nil, error = "Failed to open file: " .. tostring(open_err) }
     end
 
-    local content, read_error = path:read()
+    local stat, stat_err = vim.uv.fs_fstat(fd)
+    if not stat then
+        vim.uv.fs_close(fd)
+        return { ok = false, data = nil, error = "Failed to stat file: " .. tostring(stat_err) }
+    end
+
+    if stat.size == 0 then
+        vim.uv.fs_close(fd)
+        return { ok = true, data = "", error = nil }
+    end
+
+    local content, read_err = vim.uv.fs_read(fd, stat.size, 0)
+    vim.uv.fs_close(fd)
     if not content then
-        return { ok = false, data = nil, error = "Failed to read file: " .. (read_error or "unknown error") }
+        return { ok = false, data = nil, error = "Failed to read file: " .. tostring(read_err) }
     end
 
     return { ok = true, data = content, error = nil }
 end
 
----Write content to a file
+---Atomically write content to a file (write unique temp file in same directory + fsync + fs_rename).
+---Uses 0600 permissions for private chat history files and cleans up temp files on error.
 ---@param file_path string Path to the file
 ---@param content string Content to write
 ---@return {ok: boolean, error: string|nil} Result
 function M.write_file(file_path, content)
-    local Path = require("plenary.path")
-    local path = Path:new(file_path)
-
-    -- Ensure parent directory exists
-    local parent = path:parent()
-    if not parent:exists() then
-        parent:mkdir({ parents = true })
+    if type(content) ~= "string" then
+        return { ok = false, error = "Cannot write non-string content" }
     end
 
-    local success, write_error = pcall(function()
-        return path:write(content, "w")
-    end)
-    if not success then
-        return { ok = false, error = "Failed to write file: " .. (write_error or "unknown error") }
+    local parent = vim.fs.dirname(file_path)
+    if parent and parent ~= "" then
+        local dir_ok, dir_err = M.ensure_dir(parent)
+        if not dir_ok then
+            return { ok = false, error = "Failed to create directory: " .. tostring(dir_err) }
+        end
+    end
+
+    local tmp_path = string.format("%s.%d.%d.tmp", file_path, vim.uv.os_getpid(), vim.uv.hrtime())
+    local fd, open_err = vim.uv.fs_open(tmp_path, "w", 384) -- 0600 (owner read/write)
+    if not fd then
+        return { ok = false, error = "Failed to write file: " .. tostring(open_err) }
+    end
+
+    local write_ok, write_err = vim.uv.fs_write(fd, content, 0)
+    if not write_ok then
+        vim.uv.fs_close(fd)
+        pcall(vim.uv.fs_unlink, tmp_path)
+        return { ok = false, error = "Failed to write file: " .. tostring(write_err) }
+    end
+
+    pcall(vim.uv.fs_fsync, fd)
+    local close_ok, close_err = vim.uv.fs_close(fd)
+    if not close_ok then
+        pcall(vim.uv.fs_unlink, tmp_path)
+        return { ok = false, error = "Failed to close file: " .. tostring(close_err) }
+    end
+
+    local rename_ok, rename_err = vim.uv.fs_rename(tmp_path, file_path)
+    if not rename_ok then
+        pcall(vim.uv.fs_unlink, tmp_path)
+        return { ok = false, error = "Failed to rename temp file: " .. tostring(rename_err) }
     end
 
     return { ok = true, error = nil }
 end
 
----Write data to a JSON file
+---Write data to a JSON file atomically (pcall-guarded JSON encoding)
 ---@param file_path string Path to the file
 ---@param data table Data to write
 ---@return {ok: boolean, error: string|nil} Result
 function M.write_json(file_path, data)
-    -- Ensure data is a table
     if type(data) ~= "table" then
         return { ok = false, error = "Cannot encode non-table data" }
     end
 
-    local encoded, encode_error = vim.json.encode(data)
-    if not encoded then
-        return { ok = false, error = "Failed to encode JSON: " .. (encode_error or "unknown error") }
+    local ok, encoded = pcall(vim.json.encode, data)
+    if not ok or type(encoded) ~= "string" then
+        return { ok = false, error = "Failed to encode JSON: " .. tostring(encoded) }
     end
 
     return M.write_file(file_path, encoded)
 end
 
----Delete a file
+---Delete a file via vim.uv (no error if file does not exist)
 ---@param file_path string Path to the file
 ---@return {ok: boolean, error: string|nil} Result
 function M.delete_file(file_path)
-    local Path = require("plenary.path")
-    local path = Path:new(file_path)
-
-    if not path:exists() then
-        return { ok = true, error = nil }
-    end
-
-    local success, err = pcall(function()
-        return path:rm()
-    end)
-    if not success then
-        return { ok = false, error = "Failed to delete file: " .. (err or "unknown error") }
+    local ok, err, code = vim.uv.fs_unlink(file_path)
+    if not ok and code ~= "ENOENT" then
+        return { ok = false, error = "Failed to delete file: " .. tostring(err) }
     end
 
     return { ok = true, error = nil }
 end
----Find project root by looking for common project markers
+
+---Find project root by looking for VCS first, then common project manifest markers
 ---@param start_path? string Starting path (defaults to cwd)
 ---@return string project_root
 function M.find_project_root(start_path)
     start_path = start_path or vim.fn.getcwd()
 
+    -- Prefer VCS root so monorepo subdirectories with nested package.json/README.md still resolve to repo root
+    local vcs_root = vim.fs.root(start_path, { ".git", ".hg" })
+    if vcs_root then
+        return vcs_root
+    end
+
     local markers = {
-        ".git",
         "package.json",
         "Cargo.toml",
         "pyproject.toml",
         "go.mod",
         "pom.xml",
-        ".gitignore",
-        "README.md",
+        "flake.nix",
     }
 
     local root = vim.fs.root(start_path, markers)

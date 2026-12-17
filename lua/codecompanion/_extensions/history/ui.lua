@@ -2,12 +2,16 @@ local config = require("codecompanion.config")
 local log = require("codecompanion._extensions.history.log")
 local utils = require("codecompanion._extensions.history.utils")
 
+local PREVIEW_CACHE_MAX = 50
+
 ---@class CodeCompanion.History.UI
 ---@field storage CodeCompanion.History.Storage
 ---@field title_generator CodeCompanion.History.TitleGenerator
 ---@field default_buf_title string
 ---@field picker CodeCompanion.History.Pickers
 ---@field picker_keymaps table
+---@field _preview_cache table<string, { mtime: table|nil, lines: string[] }>
+---@field _preview_cache_order string[]
 local UI = {}
 
 ---@param opts CodeCompanion.History.Opts
@@ -24,9 +28,43 @@ function UI.new(opts, storage, title_generator)
     self.default_buf_title = opts.default_buf_title
     self.picker = opts.picker
     self.picker_keymaps = opts.picker_keymaps
+    self._preview_cache = {}
+    self._preview_cache_order = {}
 
     log:trace("Initialized UI with picker: %s", opts.picker)
     return self --[[@as CodeCompanion.History.UI]]
+end
+
+---Retrieve or compute preview lines with mtime-validated LRU caching (max 50 entries)
+---@param cache_key string
+---@param file_path string|nil
+---@param loader_fn fun(): string[]
+---@return string[]
+function UI:_get_cached_preview(cache_key, file_path, loader_fn)
+    local mtime = file_path and utils.file_mtime(file_path) or nil
+    local entry = self._preview_cache[cache_key]
+    if entry and mtime and vim.deep_equal(entry.mtime, mtime) then
+        return entry.lines
+    end
+
+    local lines = loader_fn()
+    if mtime then
+        if not entry then
+            table.insert(self._preview_cache_order, cache_key)
+            if #self._preview_cache_order > PREVIEW_CACHE_MAX then
+                local oldest = table.remove(self._preview_cache_order, 1)
+                self._preview_cache[oldest] = nil
+            end
+        end
+        self._preview_cache[cache_key] = { mtime = mtime, lines = lines }
+    end
+    return lines
+end
+
+---Invalidate cached preview lines for a given cache key
+---@param cache_key string
+function UI:_invalidate_preview(cache_key)
+    self._preview_cache[cache_key] = nil
 end
 
 ---Sync a real title with CodeCompanion v20's native chat:set_title() (H1 / winbar / metadata / registry)
@@ -295,14 +333,17 @@ function UI:open_saved_chats(filter_fn)
         ---@param chat_data CodeCompanion.History.ChatData
         ---@return string[] lines
         on_preview = function(chat_data)
-            -- Load full chat data for preview
-            local full_chat = self.storage:load_chat(chat_data.save_id)
-            if full_chat then
-                return self:_get_preview_lines(full_chat)
-            else
-                log:warn("Failed to load chat data for preview: %s", chat_data.save_id)
-                return { "Chat data not available" }
-            end
+            local save_id = chat_data.save_id
+            local chat_path = self.storage:get_chat_path(save_id)
+            return self:_get_cached_preview("chat:" .. tostring(save_id), chat_path, function()
+                local full_chat = self.storage:load_chat(save_id)
+                if full_chat then
+                    return self:_get_preview_lines(full_chat)
+                else
+                    log:warn("Failed to load chat data for preview: %s", save_id)
+                    return { "Chat data not available" }
+                end
+            end)
         end,
         ---@param chat_data CodeCompanion.History.ChatData
         on_select = function(chat_data)
@@ -339,13 +380,13 @@ function UI:open_saved_chats(filter_fn)
                 return -- User cancelled
             end
 
-            -- Delete all selected chats
-            local deleted_count = 0
+            -- Delete all selected chats in a single batched index write
+            local ids = {}
             for _, chat in ipairs(chats_to_delete) do
-                if self.storage:delete_chat(chat.save_id) then
-                    deleted_count = deleted_count + 1
-                end
+                table.insert(ids, chat.save_id)
+                self:_invalidate_preview("chat:" .. tostring(chat.save_id))
             end
+            local deleted_count = self.storage:delete_chats(ids)
 
             if deleted_count > 0 then
                 local message = deleted_count == 1 and "Chat deleted successfully"
@@ -371,6 +412,7 @@ function UI:open_saved_chats(filter_fn)
 
                 local success = self.storage:rename_chat(chat_data.save_id, new_title)
                 if success then
+                    self:_invalidate_preview("chat:" .. tostring(chat_data.save_id))
                     -- Update any open chat buffers with this save_id (using interactions.chat.buf_get_chat)
                     local found_bufnr = nil
                     local chat_module = require("codecompanion.interactions.chat")
@@ -520,14 +562,17 @@ function UI:open_summaries()
         ---@param summary_data CodeCompanion.History.SummaryIndexData
         ---@return string[] lines
         on_preview = function(summary_data)
-            -- Load full summary content for preview
-            local summary_content = self.storage:load_summary(summary_data.summary_id)
-            if summary_content then
-                return vim.split(summary_content, "\n", { plain = true })
-            else
-                log:warn("Failed to load summary for preview: %s", summary_data.summary_id)
-                return { "Summary content not available" }
-            end
+            local summary_id = summary_data.summary_id
+            local summary_path = self.storage:get_summary_path(summary_id)
+            return self:_get_cached_preview("summary:" .. tostring(summary_id), summary_path, function()
+                local summary_content = self.storage:load_summary(summary_id)
+                if summary_content then
+                    return vim.split(summary_content, "\n", { plain = true })
+                else
+                    log:warn("Failed to load summary for preview: %s", summary_id)
+                    return { "Summary content not available" }
+                end
+            end)
         end,
         ---@param summary_data CodeCompanion.History.SummaryIndexData|CodeCompanion.History.SummaryIndexData[]
         on_delete = function(summary_data)
@@ -561,13 +606,13 @@ function UI:open_summaries()
                 return -- User cancelled
             end
 
-            -- Delete all selected summaries
-            local deleted_count = 0
+            -- Delete all selected summaries in a single batched index write
+            local ids = {}
             for _, summary in ipairs(summaries_to_delete) do
-                if self.storage:delete_summary(summary.summary_id) then
-                    deleted_count = deleted_count + 1
-                end
+                table.insert(ids, summary.summary_id)
+                self:_invalidate_preview("summary:" .. tostring(summary.summary_id))
             end
+            local deleted_count = self.storage:delete_summaries(ids)
 
             if deleted_count > 0 then
                 local message = deleted_count == 1 and "Summary deleted successfully"
@@ -986,15 +1031,6 @@ function UI:_get_preview_lines(chat_data)
     return lines
 end
 
----@param chat CodeCompanion.History.Chat
----@param saved_at number
-function UI:update_last_saved(chat, saved_at)
-    log:trace("Updating last saved time for chat: %s", chat.opts.save_id or "N/A")
-    --saved at icon
-    local icon = " "
-    self:update_chat_title(chat, icon .. utils.format_time(saved_at))
-end
-
 local function select_opts(prompt, conditional)
     return {
         prompt = prompt,
@@ -1044,19 +1080,6 @@ function UI:_change_adapter(on_select)
             -- Clear old adapter's settings so incompatible parameters are not reused
             on_select(selected, nil)
         end
-    end)
-end
-
----@param available_models string[]
----@param on_select fun(model: string):nil
-function UI:_change_model(available_models, on_select)
-    local models = vim.deepcopy(available_models)
-    table.sort(models)
-    vim.ui.select(models, select_opts("Select Model"), function(selected)
-        if not selected then
-            return
-        end
-        on_select(selected)
     end)
 end
 

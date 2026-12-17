@@ -43,6 +43,8 @@ local default_opts = {
     auto_save = true,
     ---Number of days after which chats are automatically deleted (0 to disable)
     expiration_days = 0,
+    ---Maximum number of chats to keep in history (0 for unlimited)
+    max_chats = 0,
     ---Valid Picker interface ("telescope", "snacks", "fzf-lua", or "default")
     ---@type CodeCompanion.History.Pickers
     picker = pickers.history,
@@ -217,9 +219,9 @@ function History:_setup_autocommands()
                 chat.opts.title = chat.title
             end
 
-            -- Check if custom save_id exists, else generate
+            -- Check if custom save_id exists, else generate collision-resistant ID
             if not chat.opts.save_id then
-                chat.opts.save_id = tostring(os.time())
+                chat.opts.save_id = utils.generate_save_id()
                 log:trace("Generated new save_id: %s", chat.opts.save_id)
             end
 
@@ -401,7 +403,7 @@ function History:_setup_autocommands()
             -- Reset chat state
             chat.opts.title = nil
             chat.opts.title_refresh_count = 0
-            chat.opts.save_id = tostring(os.time())
+            chat.opts.save_id = utils.generate_save_id()
             log:trace("Generated new save_id after clear: %s", chat.opts.save_id)
 
             -- Update title (no summary indicator for new chat)

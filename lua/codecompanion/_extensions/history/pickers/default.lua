@@ -17,7 +17,7 @@ DefaultPicker.__index = DefaultPicker
 ---@return CodeCompanion.History.DefaultPicker
 function DefaultPicker:new(config)
     local base = setmetatable({}, self)
-    self.config = config
+    base.config = config
     return base
 end
 
@@ -126,11 +126,14 @@ function DefaultPicker:_format_summary_entry(entry)
     -- Title
     table.insert(parts, self:get_item_title(entry))
 
-    -- Project root (abbreviated)
+    -- Project root (abbreviated, cross-platform + UTF-8 safe)
     if entry.project_root then
-        local project_name = entry.project_root:match("([^/]+)$") or entry.project_root
-        if #project_name > 20 then
-            project_name = project_name:sub(1, 17) .. "..."
+        local project_name = vim.fs.basename(entry.project_root)
+        if not project_name or project_name == "" then
+            project_name = entry.project_root
+        end
+        if vim.fn.strchars(project_name) > 20 then
+            project_name = utils.truncate_utf8(project_name, 17, "...")
         end
         table.insert(parts, "(" .. project_name .. ")")
     end

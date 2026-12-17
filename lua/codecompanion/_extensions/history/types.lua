@@ -45,10 +45,11 @@
 ---@field save_chat_keymap? string | table Keymap to save the current chat
 ---@field save_chat_keymap_description? string Description for the save chat keymap (for which-key integration)
 ---@field expiration_days? number Number of days after which chats are automatically deleted (0 to disable)
+---@field max_chats? number Maximum number of chats to retain (0 for unlimited)
 ---@field summary? CodeCompanion.History.SummaryOpts Summary-related options
 ---@field memory? CodeCompanion.History.MemoryOpts
 ---@field picker_keymaps? {rename?: table, delete?: table, duplicate?: table}
----@field dir_to_save? string Directory path to save the chats
+---@field dir_to_save? string|fun(): string Directory path (or resolver function) to save the chats
 ---@field chat_filter? fun(chat_data: CodeCompanion.History.ChatIndexData): boolean Filter function for browsing chats
 
 ---@class CodeCompanion.History.ChatMessage
