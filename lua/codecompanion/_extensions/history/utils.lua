@@ -4,6 +4,36 @@ local EMPTY_DICT_MT = getmetatable(vim.empty_dict())
 local save_id_seq = 0
 local save_id_last_sec = 0
 
+---CodeCompanion can pass an HTTP response as stderr. Avoid dumping its headers.
+---@param err any
+---@return string
+function M.request_error_message(err)
+    if type(err) ~= "table" then
+        return tostring(err or "Unknown error")
+    end
+    local response = err.stderr
+    if type(response) == "string" and response ~= "" then
+        return response
+    end
+    if type(response) == "table" then
+        local body = response.body
+        if type(body) == "string" then
+            local ok, decoded = pcall(vim.json.decode, body)
+            body = ok and decoded or nil
+        end
+        if type(body) == "table" then
+            local detail = type(body.error) == "table" and body.error.message or body.error
+            if type(detail) == "string" then
+                return detail
+            end
+            if type(body.message) == "string" then
+                return body.message
+            end
+        end
+    end
+    return type(err.message) == "string" and err.message or "Unknown error"
+end
+
 ---Extract plain text safely from a message's `content` field.
 ---Handles strings, nil, Anthropic-style `{ content = "..." }` tables, and content-block arrays.
 ---@param content any
