@@ -412,8 +412,7 @@ function TitleGenerator:_make_adapter_request(chat, prompt, callback, pre_resolv
                 handle_parsed_result(result)
             end,
             on_error = function(err)
-                local err_msg = type(err) == "table" and (err.stderr or err.message or vim.inspect(err))
-                    or tostring(err or "Unknown error")
+                local err_msg = utils.request_error_message(err)
                 log:error("Title generation error: %s", err_msg)
                 callback(nil, err_msg)
             end,
@@ -435,7 +434,7 @@ function TitleGenerator:_make_adapter_request(chat, prompt, callback, pre_resolv
     client.new({ adapter = mapped }):request(payload, {
         callback = function(err, data, _adapter)
             if err and err.stderr ~= "{}" then
-                local err_msg = tostring(err.stderr or err.message or "Unknown HTTP error")
+                local err_msg = utils.request_error_message(err)
                 log:error("Title generation error: %s", err_msg)
                 return callback(nil, err_msg)
             end
