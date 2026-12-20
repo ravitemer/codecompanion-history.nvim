@@ -2,6 +2,11 @@
 
 All notable changes to `codecompanion-history.nvim` are documented in this file.
 
+## [2.0.1] - 2026-12-20
+
+### Fixed
+- Fixed a crash during summary generation and a bug that returned a Lua table instead of text during title generation when a provider returned an HTTP error such as 429. Both now report the provider's message when available, without including response headers. Thanks to [@Andy-Zi](https://github.com/Andy-Zi) for [#82](https://github.com/ravitemer/codecompanion-history.nvim/pull/82).
+
 ## [2.0.0] - 2026-12-17
 
 ### Breaking Changes
